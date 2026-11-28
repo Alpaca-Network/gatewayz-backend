@@ -138,6 +138,7 @@ class TransactionType:
     SUBSCRIPTION_CANCELLATION = "subscription_cancellation"  # Allowance forfeited on cancel
     SUBSCRIPTION_UPGRADE = "subscription_upgrade"  # Allowance reset on tier upgrade
     SUBSCRIPTION_DOWNGRADE = "subscription_downgrade"  # Allowance reset on tier downgrade
+    CRYPTO_TOPUP = "crypto_topup"  # Stablecoin transfer verified on-chain (crypto_topups)
     # Retired: nothing writes this type any more (the rate-table staking
     # rewards program and the emission staker share, removed 2026-11-25).
     # The value is kept because historical ledger rows may carry it.

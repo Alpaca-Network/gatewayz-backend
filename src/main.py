@@ -524,6 +524,10 @@ def create_app() -> FastAPI:
         ("job_disputes", "Job Cost Disputes"),
         ("verify", "Gatewayz Verify (GenLayer)"),
         ("webhooks", "Outbound Webhooks"),
+        # Stablecoin top-up (USDC/USDT): GET /v1/credits/crypto/config, POST
+        # /v1/credits/crypto/claim, GET /v1/credits/crypto/claims. Behind
+        # CRYPTO_TOPUP_ENABLED (src/services/billing/crypto_topup.py).
+        ("crypto_topup", "Stablecoin Top-Up"),
     ]
 
     # Define non-v1 routes (loaded directly on app without prefix)
