@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from src.db.client import get_db
-from src.db.model_health import is_unmeasured_status
+from src.db.model_health import UNMEASURED_STATUS_VALUES, is_unmeasured_status
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/status", tags=["status-page"])
@@ -868,6 +868,68 @@ async def search_models(
         raise HTTPException(status_code=500, detail="Failed to search models") from e
 
 
+# Probe outcomes that measure our access to a provider (429, missing or refused
+# key), not the model's health. Uptime (uptime_from_history) and incident
+# handling already leave them out; the check counts must do the same or the
+# page contradicts itself (most checks "failed" while every provider shows
+# 100% uptime).
+_UNMEASURED_CHECK_STATUSES = tuple(sorted(UNMEASURED_STATUS_VALUES))
+_SUCCESS_STATUS = "success"
+
+
+def _count_history_rows(
+    since: datetime, *, status: str | None = None, statuses: tuple[str, ...] | None = None
+) -> int:
+    """Exact row count in model_health_history since `since`.
+
+    Uses a head count rather than reading rows: a plain select is capped at
+    1000 rows by PostgREST, so counting successes in the returned rows while
+    taking the total from the exact count under-reported the success rate
+    whenever there were more than 1000 checks.
+    """
+    query = (
+        get_db()
+        .table("model_health_history")
+        .select("status", count="exact", head=True)
+        .gte("checked_at", since.isoformat())
+    )
+    if status is not None:
+        query = query.eq("status", status)
+    if statuses:
+        query = query.in_("status", list(statuses))
+    return query.execute().count or 0
+
+
+def _checks_summary(since: datetime) -> dict[str, Any]:
+    """The public checks_24h block.
+
+    total = measured + unmeasured. success_rate is over measured checks only,
+    the same ratio uptime_24h uses, so the two can be read side by side.
+    """
+    total = _count_history_rows(since)
+    successful = _count_history_rows(since, status=_SUCCESS_STATUS) if total else 0
+    unmeasured = (
+        _count_history_rows(since, statuses=_UNMEASURED_CHECK_STATUSES) if total else 0
+    )
+    measured = max(total - unmeasured, 0)
+    successful = min(successful, measured)
+    return {
+        "total": total,
+        "measured": measured,
+        "successful": successful,
+        "failed": measured - successful,
+        # Rate-limited or auth-refused probes: they say nothing about the
+        # model, so they are reported but kept out of success_rate.
+        "unmeasured": unmeasured,
+        # null, not 0, when nothing was measured. This endpoint is public and
+        # unauthenticated, so reporting 0 for "no data" tells every reader the
+        # gateway failed 100% of its checks. monitoring_active keeps "not
+        # measured" distinguishable from "measured and failing".
+        "success_rate": round(successful / measured * 100, 2) if measured > 0 else None,
+        "monitoring_active": total > 0,
+    }
+
+
 @router.get("/stats", response_model=dict[str, Any])
 async def get_stats():
     """
@@ -896,25 +958,22 @@ async def get_stats():
         incidents_response = (
             get_db()
             .table("model_health_incidents")
-            .select("severity,status", count="exact")
+            .select("status", count="exact", head=True)
             .execute()
         )
 
         total_incidents = incidents_response.count or 0
-        active_incidents = len([i for i in incidents_response.data if i.get("status") == "active"])
-
-        # Get check statistics from last 24h
-        yesterday = datetime.now(UTC) - timedelta(hours=24)
-        checks_response = (
+        # Exact head count: the rows above are capped at 1000 by PostgREST.
+        active_incidents = (
             get_db()
-            .table("model_health_history")
-            .select("status", count="exact")
-            .gte("checked_at", yesterday.isoformat())
+            .table("model_health_incidents")
+            .select("status", count="exact", head=True)
+            .eq("status", "active")
             .execute()
-        )
+        ).count or 0
 
-        total_checks = checks_response.count or 0
-        successful_checks = len([c for c in checks_response.data if c.get("status") == "success"])
+        # Check statistics from the last 24h, counted the same way uptime is.
+        checks_24h = _checks_summary(datetime.now(UTC) - timedelta(hours=24))
 
         # total_models is the catalog GET /v1/models serves, as in `/v1/status`
         # (#2325). Summing enabled tracking rows reported 123 against 68 served:
@@ -938,19 +997,7 @@ async def get_stats():
                 "active": active_incidents,
                 "resolved": total_incidents - active_incidents,
             },
-            "checks_24h": {
-                "total": total_checks,
-                "successful": successful_checks,
-                "failed": total_checks - successful_checks,
-                # null, not 0, when there are no samples. This endpoint is public
-                # and unauthenticated, so reporting 0 for "no data" tells every
-                # reader the gateway failed 100% of its checks. monitoring_active
-                # keeps "not measured" distinguishable from "measured and failing".
-                "success_rate": (
-                    round(successful_checks / total_checks * 100, 2) if total_checks > 0 else None
-                ),
-                "monitoring_active": total_checks > 0,
-            },
+            "checks_24h": checks_24h,
             "last_updated": datetime.now(UTC).isoformat(),
         }
 

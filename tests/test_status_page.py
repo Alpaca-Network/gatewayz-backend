@@ -298,18 +298,32 @@ async def test_get_stats(mock_supabase, client):
     ]
     mock_checks_response.count = 3
 
-    # Set up mock to return different responses based on table name
+    # Set up mock to return different responses based on table name. Counts
+    # are head counts, so the fake applies eq/in_ filters before counting.
+    responses = {
+        "model_health_tracking": mock_tier_response,
+        "model_health_incidents": mock_incidents_response,
+        "model_health_history": mock_checks_response,
+    }
+
     def table_side_effect(table_name):
-        mock_table = MagicMock()
-        if table_name == "model_health_tracking":
-            mock_table.select.return_value.eq.return_value.execute.return_value = mock_tier_response
-        elif table_name == "model_health_incidents":
-            mock_table.select.return_value.execute.return_value = mock_incidents_response
-        elif table_name == "model_health_history":
-            mock_table.select.return_value.gte.return_value.execute.return_value = (
-                mock_checks_response
-            )
-        return mock_table
+        rows = list(responses[table_name].data)
+        query = MagicMock()
+
+        def _eq(col, value):
+            rows[:] = [r for r in rows if r.get(col) == value]
+            return query
+
+        def _in(col, values):
+            rows[:] = [r for r in rows if r.get(col) in set(values)]
+            return query
+
+        query.select.return_value = query
+        query.gte.return_value = query
+        query.eq.side_effect = _eq
+        query.in_.side_effect = _in
+        query.execute.side_effect = lambda: MagicMock(data=list(rows), count=len(rows))
+        return query
 
     mock_supabase.return_value.table.side_effect = table_side_effect
 
@@ -321,6 +335,9 @@ async def test_get_stats(mock_supabase, client):
     assert "monitoring" in data
     assert "incidents" in data
     assert "checks_24h" in data
+    assert data["incidents"] == {"total_all_time": 2, "active": 1, "resolved": 1}
+    assert data["checks_24h"]["successful"] == 2
+    assert data["checks_24h"]["failed"] == 1
 
 
 def test_format_duration_seconds():
