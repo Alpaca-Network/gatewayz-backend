@@ -127,29 +127,37 @@ def _log_telemetry_startup_status() -> None:
 _OTLP_ENDPOINT_ENV_VARS = ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
 
 
+_otlp_guard_warned = False
+
+
 def _check_otlp_exporter_guard() -> None:
-    """Refuse to let a stray OTLP endpoint env var silently enable trace export.
+    """Make a stray OTLP endpoint env var visible without enabling trace export.
 
     No span exporter is configured anywhere in this codebase today (AI trace
     spans in src/utils/ai_tracing.py are local-only — there is no
     TracerProvider/exporter wired up). If either OTEL_EXPORTER_OTLP_* var is
-    present, it means a misconfigured deployment or an as-yet-unreviewed intent
-    to export, and either way spans have not been vetted for identity leakage
-    (threat model L8, docs/security/ANONYMITY_THREAT_MODEL.md). This function
-    does not configure anything either way — it only makes the misconfiguration
-    loudly visible so it can't slip through unnoticed. Anything that later adds
+    present, it means a leftover deployment setting or an as-yet-unreviewed
+    intent to export, and either way spans have not been vetted for identity
+    leakage (threat model L8, docs/security/ANONYMITY_THREAT_MODEL.md). This
+    function does not configure anything either way. Anything that later adds
     a real exporter must do so deliberately and update the threat model.
+
+    Logged once per process at WARNING: nothing is exported, so this is a
+    configuration notice, not an error. It used to log CRITICAL on every start,
+    which put a red error line in every deploy log for a known, inert setting.
     """
+    global _otlp_guard_warned
     present = [name for name in _OTLP_ENDPOINT_ENV_VARS if os.environ.get(name)]
-    if present:
-        logger.critical(
-            "otlp_exporter_env_present_but_export_disabled: %s set but no OTLP "
-            "span exporter is configured in this codebase (see "
-            "docs/security/ANONYMITY_THREAT_MODEL.md L8) — spans are not vetted "
-            "for identity leakage. No exporter has been enabled. Remove the "
-            "env var(s) or review before wiring one up.",
-            ", ".join(present),
-        )
+    if not present or _otlp_guard_warned:
+        return
+    _otlp_guard_warned = True
+    logger.warning(
+        "otlp_exporter_env_present_but_export_disabled: %s set but no OTLP "
+        "span exporter is configured in this codebase (see "
+        "docs/security/ANONYMITY_THREAT_MODEL.md L8). Nothing is exported. "
+        "Remove the env var(s), or review spans before wiring an exporter up.",
+        ", ".join(present),
+    )
 
 
 def _create_background_task(coro, name: str = None) -> asyncio.Task:
