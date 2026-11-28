@@ -40,7 +40,6 @@ INTERNAL_PATH_PREFIXES = (
     "/api/provider-credits",
     "/internal",
     "/circuit-breakers",
-    "/velocity-mode-status",
 )
 
 # Exact internal paths (not prefixes): the Sentry tunnel lives at POST /monitoring.
