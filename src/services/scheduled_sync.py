@@ -845,6 +845,47 @@ def start_verify_poller():
         logger.error("❌ Failed to start Verify poller: %s", e)
 
 
+_dispute_scheduler = None
+
+
+def start_dispute_poller():
+    """Advance open cost disputes every 20s (no-op unless cost disputes are configured)."""
+    global _dispute_scheduler
+    from src.services.cost_disputes import is_configured, poll_open_disputes
+
+    if not is_configured():
+        logger.info(
+            "Dispute poller not started: COST_DISPUTES_ENABLED / GENLAYER_COST_DISPUTE_CONTRACT"
+            " / GENLAYER_DISPUTE_SUBMITTER_KEY unset"
+        )
+        return
+    try:
+        _dispute_scheduler = AsyncIOScheduler()
+        _dispute_scheduler.add_job(
+            poll_open_disputes,
+            trigger=IntervalTrigger(seconds=20),
+            id="dispute_poll",
+            name="Job cost dispute poller",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        _dispute_scheduler.start()
+        logger.info("✅ Dispute poller started (every 20s)")
+    except Exception as e:
+        logger.error("❌ Failed to start dispute poller: %s", e)
+
+
+def stop_dispute_poller():
+    global _dispute_scheduler
+    if _dispute_scheduler is not None:
+        try:
+            _dispute_scheduler.shutdown(wait=False)
+        except Exception as e:
+            logger.warning("dispute poller shutdown: %s", e)
+        _dispute_scheduler = None
+
+
 def stop_verify_poller():
     global _verify_scheduler
     if _verify_scheduler is None:
@@ -1643,524 +1684,6 @@ def stop_usage_anchor_scheduler():
         _usage_anchor_scheduler = None
 
 
-# ============================================================================
-# Staking rewards (gatewayz-backend staking rewards, boss's rule: WAYZ
-# stakers are paid in inference credits) -- daily job that pays every
-# staked wallet's reward for "yesterday" (UTC). Runs once a day at
-# Config.STAKING_REWARDS_CRON_HOUR_UTC:STAKING_REWARDS_CRON_MINUTE_UTC
-# (default 00:20 UTC, after wayz_staking_sync has had time to run at least
-# once). Gated by Config.STAKING_REWARDS_ENABLED itself (off by default) --
-# unlike the on-chain sync jobs, this scheduler always starts so a job-run
-# record ("skipped: disabled") shows up on the ops page even while the
-# feature is off.
-# ============================================================================
-_staking_rewards_scheduler: AsyncIOScheduler | None = None
-
-
-async def run_scheduled_staking_rewards():
-    """Run one pass of the daily staking-rewards job
-    (src/services/staking_rewards.py::run_staking_rewards_once)."""
-    from src.services.staking_rewards import StakingRewardsStaleError, run_staking_rewards_once
-
-    run_started_at = datetime.now(UTC)
-    try:
-        result = await asyncio.to_thread(run_staking_rewards_once)
-        duration_ms = int((datetime.now(UTC) - run_started_at).total_seconds() * 1000)
-
-        if result.get("skipped") == "disabled":
-            record_job_run(
-                "staking_rewards",
-                ok=True,
-                summary={"skipped": "disabled"},
-                duration_ms=duration_ms,
-            )
-            return
-
-        logger.info(
-            "✅ Staking rewards OK | reward_date=%s wallets=%s paid=%s pending=%s skipped=%s "
-            "credits_paid=%s capped=%s",
-            result.get("reward_date"),
-            result.get("wallets"),
-            result.get("paid"),
-            result.get("pending"),
-            result.get("skipped"),
-            result.get("credits_paid"),
-            result.get("capped"),
-        )
-        record_job_run("staking_rewards", ok=True, summary=result, duration_ms=duration_ms)
-    except StakingRewardsStaleError as e:
-        logger.warning("Staking rewards skipped: %s", e)
-        record_job_run(
-            "staking_rewards",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-    except Exception as e:
-        logger.warning("Staking rewards run failed (non-fatal): %s", e)
-        record_job_run(
-            "staking_rewards",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-
-
-def start_staking_rewards_scheduler():
-    """Start the APScheduler cron job for daily staking rewards (app
-    lifespan). Always starts, regardless of STAKING_REWARDS_ENABLED -- the
-    job itself no-ops (and records a 'skipped: disabled' job run) when the
-    feature flag is off."""
-    global _staking_rewards_scheduler
-
-    hour = Config.STAKING_REWARDS_CRON_HOUR_UTC
-    minute = Config.STAKING_REWARDS_CRON_MINUTE_UTC
-    logger.info("Starting staking rewards scheduler (daily at %02d:%02d UTC)", hour, minute)
-    try:
-        _staking_rewards_scheduler = AsyncIOScheduler()
-        _staking_rewards_scheduler.add_job(
-            run_scheduled_staking_rewards,
-            trigger=CronTrigger(hour=hour, minute=minute, timezone="UTC"),
-            id="staking_rewards",
-            name="Staking Rewards Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _staking_rewards_scheduler.start()
-        logger.info(
-            "✅ Staking rewards scheduler started (next run at %02d:%02d UTC)", hour, minute
-        )
-    except Exception as e:
-        logger.error("❌ Failed to start staking rewards scheduler: %s", e)
-        logger.exception(e)
-
-
-def stop_staking_rewards_scheduler():
-    """Stop the staking-rewards APScheduler gracefully (called during shutdown)."""
-    global _staking_rewards_scheduler
-
-    if _staking_rewards_scheduler is None:
-        return
-    logger.info("Stopping staking rewards scheduler...")
-    try:
-        _staking_rewards_scheduler.shutdown(wait=True)
-        logger.info("✅ Staking rewards scheduler stopped successfully")
-    except Exception as e:
-        logger.error("❌ Error stopping staking rewards scheduler: %s", e)
-    finally:
-        _staking_rewards_scheduler = None
-
-
-# ============================================================================
-# Holdings rewards -- inference credits for tokens a user holds in a wallet
-# they proved. Two jobs:
-#
-#   holdings_snapshots -- the observation sweep, Config.HOLDINGS_SNAPSHOTS_
-#     PER_DAY times a day at evenly spaced hours. Each sweep writes one
-#     batch of wallet_holdings_snapshots rows; the day's payout is computed
-#     from the LOWEST batch, so more sweeps means a tighter floor.
-#   holdings_rewards -- the daily accrual, once a day, paying for
-#     YESTERDAY. It therefore only needs to land after that day's final
-#     sweep, which any hour today satisfies.
-#
-# Both schedulers always start, regardless of HOLDINGS_REWARDS_ENABLED --
-# the jobs themselves no-op and record a "skipped: disabled" run, so the
-# ops page shows them as healthy-but-off rather than as missing.
-# ============================================================================
-_holdings_snapshots_scheduler: AsyncIOScheduler | None = None
-_holdings_rewards_scheduler: AsyncIOScheduler | None = None
-
-
-def holdings_snapshot_cron_hours(snapshots_per_day: int) -> list[int]:
-    """The UTC hours an observation sweep fires, for `snapshots_per_day`
-    sweeps spread as evenly as whole hours allow.
-
-    Uses (i * 24) // n rather than a `*/step` cron expression so a count
-    that does not divide 24 still produces exactly that many sweeps -- with
-    a step, 5 would silently become 6.
-    """
-    count = max(1, min(int(snapshots_per_day or 1), 24))
-    return sorted({(i * 24) // count for i in range(count)})
-
-
-async def run_scheduled_holdings_snapshots():
-    """Run one holdings observation sweep
-    (src/services/holdings/snapshots.py::run_holdings_snapshots_once)."""
-    from src.services.holdings.alerts import alert_if_sweep_recorded_nothing
-    from src.services.holdings.snapshots import run_holdings_snapshots_once
-
-    run_started_at = datetime.now(UTC)
-    try:
-        result = await asyncio.to_thread(run_holdings_snapshots_once)
-        duration_ms = int((datetime.now(UTC) - run_started_at).total_seconds() * 1000)
-
-        if result.get("skipped"):
-            record_job_run("holdings_snapshots", ok=True, summary=result, duration_ms=duration_ms)
-            return
-
-        logger.info(
-            "✅ Holdings snapshots OK | considered=%s recorded=%s empty=%s rows=%s skipped=%s "
-            "failed_chains=%s",
-            result.get("wallets_considered"),
-            result.get("wallets_recorded"),
-            result.get("wallets_empty"),
-            result.get("rows_recorded"),
-            result.get("skipped"),
-            result.get("failed_chains"),
-        )
-        record_job_run("holdings_snapshots", ok=True, summary=result, duration_ms=duration_ms)
-        # A sweep that saw eligible wallets and recorded none is the failure
-        # mode that went unnoticed for three days in Oct 2026 -- tell ops.
-        # Off the event loop: delivery is a synchronous HTTP call. Guarded
-        # separately so an alerting bug can never overwrite this run's record.
-        try:
-            await asyncio.to_thread(alert_if_sweep_recorded_nothing, result)
-        except Exception as e:
-            logger.error("Holdings sweep alert check failed: %s", e)
-    except Exception as e:
-        logger.warning("Holdings snapshots run failed (non-fatal): %s", e)
-        record_job_run(
-            "holdings_snapshots",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-
-
-async def run_scheduled_holdings_sweep_watchdog():
-    """Hourly: alert when no sweep has recorded a wallet for
-    HOLDINGS_SWEEP_STALE_HOURS while eligible wallets exist
-    (src/services/holdings/alerts.py::check_sweep_staleness). Catches the
-    sweep not running at all, which its own post-run alert cannot."""
-    from src.services.holdings.alerts import check_sweep_staleness
-
-    run_started_at = datetime.now(UTC)
-    try:
-        status = await asyncio.to_thread(check_sweep_staleness)
-        duration_ms = int((datetime.now(UTC) - run_started_at).total_seconds() * 1000)
-        if status.get("stale"):
-            logger.warning("Holdings sweep is stale: %s", status)
-        record_job_run("holdings_sweep_watchdog", ok=True, summary=status, duration_ms=duration_ms)
-    except Exception as e:
-        logger.warning("Holdings sweep watchdog failed (non-fatal): %s", e)
-        record_job_run(
-            "holdings_sweep_watchdog",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-
-
-async def run_scheduled_holdings_rewards():
-    """Run one pass of the daily holdings accrual
-    (src/services/holdings/rewards.py::run_holdings_rewards_once)."""
-    from src.services.holdings.rewards import (
-        HoldingsSnapshotsMissingError,
-        run_holdings_rewards_once,
-    )
-
-    run_started_at = datetime.now(UTC)
-    try:
-        result = await asyncio.to_thread(run_holdings_rewards_once)
-        duration_ms = int((datetime.now(UTC) - run_started_at).total_seconds() * 1000)
-
-        if result.get("skipped") == "disabled":
-            record_job_run(
-                "holdings_rewards",
-                ok=True,
-                summary={"skipped": "disabled"},
-                duration_ms=duration_ms,
-            )
-            return
-
-        logger.info(
-            "✅ Holdings rewards OK | reward_date=%s wallets=%s paid=%s pending=%s "
-            "credits_paid=%s capped=%s budget_skipped=%s skipped=%s",
-            result.get("reward_date"),
-            result.get("wallets"),
-            result.get("paid"),
-            result.get("pending"),
-            result.get("credits_paid"),
-            result.get("capped"),
-            result.get("budget_skipped"),
-            result.get("skipped"),
-        )
-        record_job_run("holdings_rewards", ok=True, summary=result, duration_ms=duration_ms)
-    except HoldingsSnapshotsMissingError as e:
-        # Not a crash, but not a success either: the date has no observed
-        # balances, which means the sweep did not run. An operator has to
-        # see that rather than a silently empty payout.
-        logger.warning("Holdings rewards skipped: %s", e)
-        record_job_run(
-            "holdings_rewards",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-    except Exception as e:
-        logger.warning("Holdings rewards run failed (non-fatal): %s", e)
-        record_job_run(
-            "holdings_rewards",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-
-
-def start_holdings_snapshots_scheduler():
-    """Start the APScheduler cron job for the holdings observation sweep
-    (app lifespan). Always starts -- see this section's header."""
-    global _holdings_snapshots_scheduler
-
-    hours = holdings_snapshot_cron_hours(Config.HOLDINGS_SNAPSHOTS_PER_DAY)
-    minute = Config.HOLDINGS_SNAPSHOT_CRON_MINUTE_UTC
-    hour_expr = ",".join(str(h) for h in hours)
-    logger.info("Starting holdings snapshots scheduler (UTC hours %s at :%02d)", hour_expr, minute)
-    try:
-        _holdings_snapshots_scheduler = AsyncIOScheduler()
-        _holdings_snapshots_scheduler.add_job(
-            run_scheduled_holdings_snapshots,
-            trigger=CronTrigger(hour=hour_expr, minute=minute, timezone="UTC"),
-            id="holdings_snapshots",
-            name="Holdings Snapshots Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        # The staleness watchdog shares this scheduler: it exists to watch
-        # this job, and its lifecycle is this job's.
-        _holdings_snapshots_scheduler.add_job(
-            run_scheduled_holdings_sweep_watchdog,
-            trigger=CronTrigger(minute=(minute + 30) % 60, timezone="UTC"),
-            id="holdings_sweep_watchdog",
-            name="Holdings Sweep Watchdog",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _holdings_snapshots_scheduler.start()
-        logger.info("✅ Holdings snapshots scheduler started (%s sweeps/day)", len(hours))
-    except Exception as e:
-        logger.error("❌ Failed to start holdings snapshots scheduler: %s", e)
-        logger.exception(e)
-
-
-def stop_holdings_snapshots_scheduler():
-    """Stop the holdings observation sweep scheduler gracefully."""
-    global _holdings_snapshots_scheduler
-
-    if _holdings_snapshots_scheduler is None:
-        return
-    logger.info("Stopping holdings snapshots scheduler...")
-    try:
-        _holdings_snapshots_scheduler.shutdown(wait=True)
-        logger.info("✅ Holdings snapshots scheduler stopped successfully")
-    except Exception as e:
-        logger.error("❌ Error stopping holdings snapshots scheduler: %s", e)
-    finally:
-        _holdings_snapshots_scheduler = None
-
-
-def start_holdings_rewards_scheduler():
-    """Start the APScheduler cron job for the daily holdings accrual (app
-    lifespan). Always starts -- see this section's header."""
-    global _holdings_rewards_scheduler
-
-    hour = Config.HOLDINGS_REWARDS_CRON_HOUR_UTC
-    minute = Config.HOLDINGS_REWARDS_CRON_MINUTE_UTC
-    logger.info("Starting holdings rewards scheduler (daily at %02d:%02d UTC)", hour, minute)
-    try:
-        _holdings_rewards_scheduler = AsyncIOScheduler()
-        _holdings_rewards_scheduler.add_job(
-            run_scheduled_holdings_rewards,
-            trigger=CronTrigger(hour=hour, minute=minute, timezone="UTC"),
-            id="holdings_rewards",
-            name="Holdings Rewards Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _holdings_rewards_scheduler.start()
-        logger.info(
-            "✅ Holdings rewards scheduler started (next run at %02d:%02d UTC)", hour, minute
-        )
-    except Exception as e:
-        logger.error("❌ Failed to start holdings rewards scheduler: %s", e)
-        logger.exception(e)
-
-
-def stop_holdings_rewards_scheduler():
-    """Stop the daily holdings accrual scheduler gracefully."""
-    global _holdings_rewards_scheduler
-
-    if _holdings_rewards_scheduler is None:
-        return
-    logger.info("Stopping holdings rewards scheduler...")
-    try:
-        _holdings_rewards_scheduler.shutdown(wait=True)
-        logger.info("✅ Holdings rewards scheduler stopped successfully")
-    except Exception as e:
-        logger.error("❌ Error stopping holdings rewards scheduler: %s", e)
-    finally:
-        _holdings_rewards_scheduler = None
-
-
-# ============================================================================
-# Delegated staking (src/services/delegation/) -- an inference allowance for
-# stake delegated to the Gatewayz StakeWise vault / Cardano pool. Three jobs on
-# one scheduler:
-#
-#   delegation_measurements -- DELEGATION_MEASUREMENTS_PER_DAY sweeps a day at
-#     evenly spaced hours (same spacing as holdings), recording each linked
-#     wallet's delegated amount, zero included.
-#   delegation_reconciliation -- daily: record the revenue that reached us and
-#     pause an asset whose granted cost outran it (fail closed).
-#   delegation_accruals -- daily, after reconciliation, paying for YESTERDAY
-#     (v2 allowance model only; a no-op in the default reward_share model).
-#   delegation_attribution -- daily, after reconciliation: each linked wallet's
-#     pro-rata share of the revenue just recorded, granted as an inference
-#     discount (v3 reward_share model).
-#
-# Always started; every job no-ops (records "skipped: disabled") while
-# DELEGATED_STAKING_ENABLED is off, and per asset while its vault / pool is
-# unset, so the ops page shows them as off rather than missing.
-# ============================================================================
-_delegation_scheduler: AsyncIOScheduler | None = None
-
-
-async def _run_delegation_job(name: str, fn, *args) -> dict[str, Any] | None:
-    """Run one delegation job off the event loop and record it. Never raises."""
-    run_started_at = datetime.now(UTC)
-    try:
-        result = await asyncio.to_thread(fn, *args)
-        duration_ms = int((datetime.now(UTC) - run_started_at).total_seconds() * 1000)
-        if not result.get("skipped"):
-            logger.info("✅ %s OK | %s", name, result)
-        record_job_run(name, ok=True, summary=result, duration_ms=duration_ms)
-        return result
-    except Exception as e:
-        logger.warning("%s run failed (non-fatal): %s", name, e)
-        record_job_run(
-            name,
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
-        return None
-
-
-async def run_scheduled_delegation_measurements():
-    from src.services.delegation.alerts import alert_if_measured_nothing
-    from src.services.delegation.measurements import run_delegation_measurements_once
-
-    result = await _run_delegation_job("delegation_measurements", run_delegation_measurements_once)
-    if result:
-        try:
-            await asyncio.to_thread(alert_if_measured_nothing, result)
-        except Exception as e:
-            logger.error("Delegation measurement alert check failed: %s", e)
-
-
-async def run_scheduled_delegation_accruals():
-    from src.services.delegation.rewards import run_delegation_accruals_once
-
-    await _run_delegation_job("delegation_accruals", run_delegation_accruals_once)
-
-
-async def run_scheduled_delegation_reconciliation():
-    from src.services.delegation.reconciliation import run_delegation_reconciliation_once
-
-    await _run_delegation_job("delegation_reconciliation", run_delegation_reconciliation_once)
-
-
-async def run_scheduled_delegation_attribution():
-    from src.services.delegation.attribution import run_delegation_attribution_once
-
-    await _run_delegation_job("delegation_attribution", run_delegation_attribution_once)
-
-
-def start_delegation_scheduler():
-    """Start the delegated-staking jobs (app lifespan). Always starts."""
-    global _delegation_scheduler
-
-    hours = holdings_snapshot_cron_hours(Config.DELEGATION_MEASUREMENTS_PER_DAY)
-    hour_expr = ",".join(str(h) for h in hours)
-    try:
-        _delegation_scheduler = AsyncIOScheduler()
-        _delegation_scheduler.add_job(
-            run_scheduled_delegation_measurements,
-            trigger=CronTrigger(
-                hour=hour_expr,
-                minute=Config.DELEGATION_MEASUREMENT_CRON_MINUTE_UTC,
-                timezone="UTC",
-            ),
-            id="delegation_measurements",
-            name="Delegation Measurements Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _delegation_scheduler.add_job(
-            run_scheduled_delegation_reconciliation,
-            trigger=CronTrigger(
-                hour=Config.DELEGATION_RECONCILIATION_CRON_HOUR_UTC,
-                minute=Config.DELEGATION_RECONCILIATION_CRON_MINUTE_UTC,
-                timezone="UTC",
-            ),
-            id="delegation_reconciliation",
-            name="Delegation Reconciliation Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _delegation_scheduler.add_job(
-            run_scheduled_delegation_accruals,
-            trigger=CronTrigger(
-                hour=Config.DELEGATION_ACCRUAL_CRON_HOUR_UTC,
-                minute=Config.DELEGATION_ACCRUAL_CRON_MINUTE_UTC,
-                timezone="UTC",
-            ),
-            id="delegation_accruals",
-            name="Delegation Accruals Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _delegation_scheduler.add_job(
-            run_scheduled_delegation_attribution,
-            trigger=CronTrigger(
-                hour=Config.DELEGATION_ATTRIBUTION_CRON_HOUR_UTC,
-                minute=Config.DELEGATION_ATTRIBUTION_CRON_MINUTE_UTC,
-                timezone="UTC",
-            ),
-            id="delegation_attribution",
-            name="Delegation Reward-Share Attribution Job",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        _delegation_scheduler.start()
-        logger.info("✅ Delegation scheduler started (measurements at UTC hours %s)", hour_expr)
-    except Exception as e:
-        logger.error("❌ Failed to start delegation scheduler: %s", e)
-        logger.exception(e)
-
-
-def stop_delegation_scheduler():
-    global _delegation_scheduler
-
-    if _delegation_scheduler is None:
-        return
-    try:
-        _delegation_scheduler.shutdown(wait=True)
-        logger.info("✅ Delegation scheduler stopped successfully")
-    except Exception as e:
-        logger.error("❌ Error stopping delegation scheduler: %s", e)
-    finally:
-        _delegation_scheduler = None
-
-
 def get_pricing_drift_status() -> dict[str, Any]:
     """Get the current status of the pricing-drift monitor (for health monitoring)."""
     return {
@@ -2181,14 +1704,15 @@ def get_pricing_drift_status() -> dict[str, Any]:
 
 
 # ============================================================================
-# Emission Epoch Job (Chutes-style WAYZ emission rewards, gatewayz-backend
-# tokenomics) -- daily job that splits WAYZ_DAILY_EMISSION 41/41/18 between
-# providers (by 7-day rolling score), stakers (pro-rata to stake), and
-# treasury. Runs once a day at Config.EMISSION_EPOCH_CRON_HOUR_UTC:
-# EMISSION_EPOCH_CRON_MINUTE_UTC (default 00:40 UTC -- after staking_rewards
-# at 00:20 and gpu_spot_check, per docs/tokenomics/EMISSION.md). Gated by
-# Config.REWARDS_MODE == 'emission' itself (default 'per_unit') -- like
-# staking_rewards, this scheduler always starts so a job-run record (a
+# Emission Epoch Job (score-based GPU provider emission rewards) -- daily
+# job that splits WAYZ_DAILY_EMISSION between GPU providers (by 7-day
+# rolling score) and the treasury. A staker share existed in an earlier
+# design and was removed on 2026-11-25. Runs once a day at
+# Config.EMISSION_EPOCH_CRON_HOUR_UTC:
+# EMISSION_EPOCH_CRON_MINUTE_UTC (default 00:40 UTC -- after
+# gpu_spot_check, per docs/tokenomics/EMISSION.md). Gated by
+# Config.REWARDS_MODE == 'emission' itself (default 'per_unit') -- this
+# scheduler always starts so a job-run record (a
 # clear "skipped: disabled" / "skipped: bad_config") shows up on the ops
 # page even while the feature is off.
 # ============================================================================
@@ -2199,7 +1723,6 @@ async def run_scheduled_emission_epoch():
     """Run one pass of the daily emission_epoch job
     (src/services/emission/epoch.py::run_emission_epoch)."""
     from src.services.emission.epoch import run_emission_epoch
-    from src.services.staking_rewards import StakingRewardsStaleError
 
     run_started_at = datetime.now(UTC)
     try:
@@ -2211,23 +1734,14 @@ async def run_scheduled_emission_epoch():
             return
 
         logger.info(
-            "✅ Emission epoch OK | epoch_date=%s providers_scored=%s stakers_paid=%s "
-            "credits_paid=%s dust_wei=%s",
+            "✅ Emission epoch OK | epoch_date=%s providers_scored=%s "
+            "providers_usd_micros=%s dust_wei=%s",
             result.get("epoch_date"),
             result.get("providers_scored"),
-            result.get("stakers_paid"),
-            result.get("credits_paid"),
+            result.get("providers_usd_micros"),
             result.get("dust_wei"),
         )
         record_job_run("emission_epoch", ok=True, summary=result, duration_ms=duration_ms)
-    except StakingRewardsStaleError as e:
-        logger.warning("Emission epoch skipped: %s", e)
-        record_job_run(
-            "emission_epoch",
-            ok=False,
-            error=str(e),
-            duration_ms=int((datetime.now(UTC) - run_started_at).total_seconds() * 1000),
-        )
     except Exception as e:
         logger.warning("Emission epoch run failed (non-fatal): %s", e)
         record_job_run(

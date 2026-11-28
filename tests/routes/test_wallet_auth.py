@@ -9,7 +9,7 @@ from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
 from src.main import app
-from src.security.deps import get_user_id
+from src.security.deps import get_account_owner_id, get_user_id
 from src.security.siwe import build_siwe_message
 from src.services.auth_rate_limiting import AuthRateLimitResult
 
@@ -34,13 +34,16 @@ def _override_user_id():
     (rather than a bare pop) so whatever override was already in effect
     when this fixture's setup ran -- another module's, or none -- is put
     back afterward instead of being clobbered to unset."""
-    previous = app.dependency_overrides.get(get_user_id)
-    app.dependency_overrides[get_user_id] = lambda: _TEST_USER_ID
+    deps = (get_user_id, get_account_owner_id)
+    previous = {dep: app.dependency_overrides.get(dep) for dep in deps}
+    for dep in deps:
+        app.dependency_overrides[dep] = lambda: _TEST_USER_ID
     yield
-    if previous is None:
-        app.dependency_overrides.pop(get_user_id, None)
-    else:
-        app.dependency_overrides[get_user_id] = previous
+    for dep, before in previous.items():
+        if before is None:
+            app.dependency_overrides.pop(dep, None)
+        else:
+            app.dependency_overrides[dep] = before
 
 
 def _sign(account, message: str) -> str:
@@ -164,7 +167,6 @@ def test_nonce_rejects_malformed_address():
 # ---------------------------------------------------------------------------
 
 
-@patch("src.services.staking_rewards.pay_pending_for_wallet")
 @patch("src.routes.wallet_auth.link_wallet")
 @patch("src.routes.wallet_auth.create_api_key")
 @patch("src.routes.wallet_auth.resolve_key_environment")
@@ -182,7 +184,6 @@ def test_verify_new_wallet_signs_up_and_provisions_key(
     mock_resolve_env,
     mock_create_api_key,
     mock_link_wallet,
-    mock_pay_pending,
 ):
     mock_rl.return_value = _ALLOWED
     account = Account.create()
@@ -234,8 +235,6 @@ def test_verify_new_wallet_signs_up_and_provisions_key(
     assert args[1] == account.address.lower()
     assert kwargs["source"] == "siwe"
     assert kwargs["make_primary"] is True
-
-    mock_pay_pending.assert_called_once_with(account.address.lower(), 99)
 
 
 @patch("src.routes.wallet_auth._handle_existing_user")
@@ -559,40 +558,6 @@ def test_link_first_wallet_becomes_primary(
     assert kwargs["make_primary"] is True
 
 
-@patch("src.services.staking_rewards.pay_pending_for_wallet")
-@patch("src.routes.wallet_auth.link_wallet")
-@patch("src.routes.wallet_auth.count_wallets")
-@patch("src.routes.wallet_auth.get_wallet")
-@patch("src.routes.wallet_auth.get_redis_client")
-def test_link_pays_pending_staking_rewards_on_success(
-    mock_get_redis, mock_get_wallet, mock_count_wallets, mock_link_wallet, mock_pay_pending
-):
-    account = Account.create()
-    message = _link_message(account.address, user_id=_TEST_USER_ID)
-    mock_get_redis.return_value = _redis(getdel_return=message)
-    mock_get_wallet.return_value = None
-    mock_count_wallets.return_value = 0
-    mock_link_wallet.return_value = {
-        "wallet_address": account.address.lower(),
-        "source": "siwe",
-        "is_primary": True,
-        "wallet_client_type": None,
-        "verified_at": "2026-09-03T00:00:00Z",
-    }
-
-    response = client.post(
-        "/auth/wallet/link",
-        json={
-            "wallet_address": account.address,
-            "message": message,
-            "signature": _sign(account, message),
-        },
-    )
-
-    assert response.status_code == 200
-    mock_pay_pending.assert_called_once_with(account.address.lower(), _TEST_USER_ID)
-
-
 @patch("src.routes.wallet_auth.get_wallet")
 @patch("src.routes.wallet_auth.get_redis_client")
 def test_link_is_idempotent_when_already_linked_to_caller(mock_get_redis, mock_get_wallet):
@@ -666,7 +631,7 @@ def test_list_wallets(mock_get_wallets):
 
 
 @patch("src.routes.wallet_auth.unlink_wallet")
-@patch("src.routes.wallet_auth.count_wallets")
+@patch("src.routes.wallet_auth.count_evm_wallets")
 @patch("src.routes.wallet_auth.users_module")
 @patch("src.routes.wallet_auth.get_wallet")
 def test_unlink_wallet_success(mock_get_wallet, mock_users_module, mock_count_wallets, mock_unlink):
@@ -681,7 +646,7 @@ def test_unlink_wallet_success(mock_get_wallet, mock_users_module, mock_count_wa
     assert response.status_code == 200
 
 
-@patch("src.routes.wallet_auth.count_wallets")
+@patch("src.routes.wallet_auth.count_evm_wallets")
 @patch("src.routes.wallet_auth.users_module")
 @patch("src.routes.wallet_auth.get_wallet")
 def test_unlink_wallet_blocks_last_auth_method(
@@ -708,7 +673,7 @@ def test_unlink_wallet_404_when_not_linked_to_caller(mock_get_wallet):
 
 
 @patch("src.routes.wallet_auth.unlink_wallet")
-@patch("src.routes.wallet_auth.count_wallets")
+@patch("src.routes.wallet_auth.count_evm_wallets")
 @patch("src.routes.wallet_auth.users_module")
 @patch("src.routes.wallet_auth.get_wallet")
 def test_unlink_wallet_fails_closed_when_user_lookup_errors(
@@ -728,3 +693,44 @@ def test_unlink_wallet_fails_closed_when_user_lookup_errors(
     assert response.status_code == 503
     mock_count_wallets.assert_not_called()
     mock_unlink.assert_not_called()
+
+
+@patch("src.routes.wallet_auth.unlink_wallet", return_value=True)
+@patch("src.routes.wallet_auth.count_evm_wallets", return_value=1)
+@patch("src.routes.wallet_auth.users_module")
+@patch("src.routes.wallet_auth.get_wallet")
+def test_unlink_last_evm_wallet_is_refused_even_with_a_stake_address_linked(
+    mock_get_wallet, mock_users_module, mock_count_evm, mock_unlink
+):
+    """A stake address never signs in, so it does not count as a way back in:
+    with one EVM wallet and one stake address, the EVM wallet stays."""
+    address = "0x" + "b" * 40
+    mock_get_wallet.return_value = {"user_id": _TEST_USER_ID, "wallet_address": address}
+    mock_users_module.get_user_by_id.return_value = {"id": _TEST_USER_ID, "auth_method": "wallet"}
+
+    response = client.delete(f"/auth/wallets/{address}")
+
+    assert response.status_code == 400
+    mock_unlink.assert_not_called()
+
+
+@patch("src.routes.wallet_auth.unlink_wallet", return_value=True)
+@patch("src.routes.wallet_auth.count_evm_wallets", return_value=1)
+@patch("src.routes.wallet_auth.users_module")
+@patch("src.routes.wallet_auth.get_wallet")
+def test_a_stake_address_can_be_unlinked_from_a_wallet_account(
+    mock_get_wallet, mock_users_module, mock_count_evm, mock_unlink
+):
+    stake = "stake1" + "u" * 53
+    mock_get_wallet.return_value = {
+        "user_id": _TEST_USER_ID,
+        "wallet_address": stake,
+        "chain_namespace": "cip34",
+    }
+    mock_users_module.get_user_by_id.return_value = {"id": _TEST_USER_ID, "auth_method": "wallet"}
+
+    with patch("src.routes.wallet_auth._normalize_linked_address", return_value=stake):
+        response = client.delete(f"/auth/wallets/{stake}")
+
+    assert response.status_code == 200
+    mock_unlink.assert_called_once()

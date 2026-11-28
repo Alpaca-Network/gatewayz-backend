@@ -33,6 +33,9 @@ from src.services.anonymous_rate_limiter import (
     validate_anonymous_request,
 )
 from src.services.auth_rate_limiting import get_client_ip
+from src.services.billing import credit_holds
+from src.services.billing.credit_precheck import input_tokens_floor
+from src.services.discount_credits.billing import release_for_request_async
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
 from src.services.key_purpose import enforce_no_routing_alias, is_validator_key
 from src.services.passive_health_monitor import capture_model_health
@@ -321,14 +324,17 @@ def _fallback_get_user(api_key: str):
     try:
         supabase_module = importlib.import_module("src.config.supabase_config")
         client = supabase_module.get_supabase_client()
-        result = client.table("users").select("*").eq("api_key", api_key).execute()
-        if result.data:
-            logging.getLogger(__name__).debug("Fallback user lookup succeeded for %s", api_key)
-            return result.data[0]
-        logging.getLogger(__name__).debug(
-            "Fallback lookup found no data; table snapshot=%s",
-            client.table("users").select("*").execute().data,
-        )
+        # api_keys_new by key_hash, then legacy users.api_key behind the
+        # API_KEY_PLAINTEXT_FALLBACK flag. Never log the key or table rows.
+        from src.db.api_key_lookup import find_user_row
+
+        user = find_user_row(client, api_key)
+        if user:
+            logging.getLogger(__name__).debug(
+                "Fallback user lookup succeeded for %s", mask_key(api_key)
+            )
+            return user
+        logging.getLogger(__name__).debug("Fallback lookup found no user")
     except Exception as exc:
         logging.getLogger(__name__).debug(
             "Fallback user lookup error for %s: %s", mask_key(api_key), exc
@@ -339,7 +345,11 @@ def _fallback_get_user(api_key: str):
 
 from src.routes.chat_context import inject_conversation_history, persist_conversation_turn
 from src.routes.chat_request import prepare_upstream_request
-from src.routes.chat_routing import resolve_auto_routed_model, resolve_model_routing
+from src.routes.chat_routing import (
+    enforce_balance_before_auto_routing,
+    resolve_auto_routed_model,
+    resolve_model_routing,
+)
 from src.routes.chat_streaming import stream_generator  # noqa: F401
 from src.services.provider_failover import restrict_chain_for_zero_balance_free_model
 
@@ -478,6 +488,10 @@ async def chat_completions(
     # 400 -- never a router's pick. Checked before the alias resolver below.
     enforce_no_routing_alias(identity.user, req.model)
 
+    # The auto-routing classifier below is itself a model call, so it runs only
+    # for a caller who passes the basic credit check (a positive balance).
+    enforce_balance_before_auto_routing(req.model, is_anonymous, identity.user)
+
     # Resolve `auto`/`router:*` aliases to a real model BEFORE the pricing gate
     # below, which treats req.model as a real catalog/pricing model and 400s
     # otherwise. No-op for explicit models and for anonymous requests (see
@@ -508,6 +522,12 @@ async def chat_completions(
     # pre-check. Must be released on EVERY exit path — a leaked slot
     # permanently 429s the key ("Concurrency limit exceeded") until restart.
     concurrency_slot_held = False
+    # The account a discount credits hold was placed for at the credit
+    # pre-check below (None when none was). The hold is keyed by request_id
+    # and settled by billing; an exit that never reaches billing releases it.
+    discount_hold_user_id = None
+    # Same for a credit hold (CREDIT_HOLDS_ENABLED).
+    credit_hold_user_id = None
 
     try:
         # === 1) User + plan/trial prechecks (OPTIMIZED: parallelized DB calls) ===
@@ -733,34 +753,80 @@ async def chat_completions(
             _user_credits = float(user.get("subscription_allowance") or 0) + float(
                 user.get("purchased_credits") or 0
             )
+            from src.services.billing import card_auto_topup
+
+            if _user_credits <= 0:
+                # Last resort before refusing: the saved card (CARD_AUTO_TOPUP_ENABLED;
+                # 0 at once, no DB call, unless the account set it up).
+                _user_credits += float(await card_auto_topup.auto_topup_async(user))
             if _user_credits <= 0:
                 raise APIExceptions.payment_required(credits=_user_credits)
-            from src.services.delegation.discount import (
+            # An unpaid balance from earlier usage blocks new paid requests
+            # (CREDIT_DEBT_ENABLED; no DB call while off).
+            if await credit_holds.has_unpaid_debt_async(user.get("id")):
+                raise credit_holds.outstanding_balance_error()
+            from src.services.discount_credits.billing import (
                 discount_aware_credits_async,
-                discount_enabled,
+                discount_enabled_for,
             )
 
-            _msgs = [{"role": m.role, "content": m.content} for m in req.messages]
-            # List-price capacity incl. this request's held inference discount
+            # Every input counts: tool calls and results, images, documents
+            # and tool definitions as well as message text.
+            _msgs = [m.model_dump(exclude_none=True) for m in req.messages]
+            _estimate_inputs = {
+                "tools": req.tools,
+                "tool_choice": req.tool_choice,
+                "input_tokens_floor": input_tokens_floor(request),
+            }
+            # List-price capacity incl. this request's held discount credits
             # (identity, no DB call, while disabled).
             _credit_capacity = _user_credits
-            if discount_enabled():
+            if discount_enabled_for(user.get("id")):
                 from src.services.billing.credit_precheck import calculate_maximum_cost
 
                 _max_cost, _, _ = calculate_maximum_cost(
-                    req.model, _msgs, getattr(req, "max_tokens", None)
+                    req.model, _msgs, getattr(req, "max_tokens", None), **_estimate_inputs
                 )
+                discount_hold_user_id = user.get("id")
                 _credit_capacity = await discount_aware_credits_async(
                     user.get("id"), _user_credits, _max_cost, request_id
                 )
-            _precheck = estimate_and_check_credits(
-                model_id=req.model,
-                messages=_msgs,
-                user_credits=_credit_capacity,
-                max_tokens=getattr(req, "max_tokens", None),
-            )
+            for _topup_round in (0, 1):
+                _precheck = estimate_and_check_credits(
+                    model_id=req.model,
+                    messages=_msgs,
+                    user_credits=_credit_capacity,
+                    max_tokens=getattr(req, "max_tokens", None),
+                    **_estimate_inputs,
+                )
+                if _topup_round or not card_auto_topup.needs_topup(_precheck):
+                    break
+                # Discount credits and the paid balance fall short: charge the
+                # saved card for the account's top-up amount, then check once
+                # more. Capacity grows by at least what was added.
+                _added = float(
+                    await card_auto_topup.auto_topup_async(
+                        user, card_auto_topup.shortfall_usd(_precheck)
+                    )
+                )
+                if _added <= 0:
+                    break
+                _user_credits += _added
+                _credit_capacity += _added
             if not _precheck["allowed"] and _precheck.get("capped_max_tokens") is None:
                 raise APIExceptions.payment_required(credits=_user_credits)
+            # Reserve this request's maximum paid cost so concurrent requests
+            # cannot all count the same balance (CREDIT_HOLDS_ENABLED; no DB
+            # call while off). Settled by billing, released on failure.
+            if credit_holds.holds_enabled():
+                credit_hold_user_id = user.get("id")
+                _hold_amount = credit_holds.paid_part(
+                    _precheck["max_cost"], _user_credits, _credit_capacity
+                )
+                if not await credit_holds.place_hold_async(
+                    user.get("id"), _hold_amount, request_id
+                ):
+                    raise APIExceptions.payment_required(credits=_user_credits)
 
         # Daily usage limit: refuse BEFORE any upstream spend. Done once here (not in
         # the per-provider handler) so provider failover doesn't repeat the lookup.
@@ -1294,6 +1360,12 @@ async def chat_completions(
                 await rate_limit_mgr.release_concurrency(api_key)
             except Exception as release_exc:
                 logger.debug("Failed to release concurrency on error: %s", release_exc)
+        if discount_hold_user_id is not None:
+            # Free the discount hold if billing did not settle it (a no-op
+            # when it did).
+            await release_for_request_async(discount_hold_user_id, request_id)
+        if credit_hold_user_id is not None:
+            await credit_holds.release_hold_async(credit_hold_user_id, request_id)
 
         # Save failed request for HTTPException errors (rate limits, auth errors, etc.)
         await save_failed_request(
@@ -1325,6 +1397,12 @@ async def chat_completions(
                 await rate_limit_mgr.release_concurrency(api_key)
             except Exception as release_exc:
                 logger.debug("Failed to release concurrency on error: %s", release_exc)
+        if discount_hold_user_id is not None:
+            # Free the discount hold if billing did not settle it (a no-op
+            # when it did).
+            await release_for_request_async(discount_hold_user_id, request_id)
+        if credit_hold_user_id is not None:
+            await credit_holds.release_hold_async(credit_hold_user_id, request_id)
 
         # Save failed request for unexpected errors
         await save_failed_request(

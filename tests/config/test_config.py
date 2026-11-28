@@ -59,14 +59,59 @@ class TestConfigEnvironmentDetection:
 
         from src.config import config
 
-        monkeypatch.setenv("DELEGATION_ALLOW_CARDANO_TESTNET", "true")
+        monkeypatch.setenv("WALLET_LINK_ALLOW_CARDANO_TESTNET", "true")
         monkeypatch.setenv("APP_ENV", "production")
         importlib.reload(config)
-        assert config.Config.DELEGATION_ALLOW_CARDANO_TESTNET is False
+        assert config.Config.WALLET_LINK_ALLOW_CARDANO_TESTNET is False
 
         monkeypatch.setenv("APP_ENV", "staging")
         importlib.reload(config)
-        assert config.Config.DELEGATION_ALLOW_CARDANO_TESTNET is True
+        assert config.Config.WALLET_LINK_ALLOW_CARDANO_TESTNET is True
+
+    def test_credit_holds_and_unpaid_balances_are_off_by_default(self, monkeypatch):
+        """Holds and unpaid balances change billing only once switched on."""
+        import importlib
+
+        from src.config import config
+
+        for name in ("CREDIT_HOLDS_ENABLED", "CREDIT_DEBT_ENABLED", "CREDIT_HOLD_TTL_SECONDS"):
+            monkeypatch.delenv(name, raising=False)
+        importlib.reload(config)
+        assert config.Config.CREDIT_HOLDS_ENABLED is False
+        assert config.Config.CREDIT_DEBT_ENABLED is False
+        assert config.Config.CREDIT_HOLD_TTL_SECONDS == 900
+
+    def test_discount_credits_billing_is_off_by_default(self, monkeypatch):
+        """Billing must not draw on discount credits unless explicitly enabled,
+        and the retired flag names switch nothing on."""
+        import importlib
+
+        from src.config import config
+
+        for name in (
+            "VAULT_DISCOUNT_BILLING_ENABLED",
+            "VAULT_DISCOUNT_PERCENT",
+            "VAULT_DISCOUNT_HOLD_TTL_SECONDS",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("DELEGATED_STAKING_ENABLED", "true")
+        monkeypatch.setenv("DELEGATION_DISCOUNT_ENABLED", "true")
+        importlib.reload(config)
+        assert config.Config.VAULT_DISCOUNT_BILLING_ENABLED is False
+        assert str(config.Config.VAULT_DISCOUNT_PERCENT) == "0.99"
+        assert config.Config.VAULT_DISCOUNT_HOLD_TTL_SECONDS == 900
+        assert not hasattr(config.Config, "DELEGATED_STAKING_ENABLED")
+        assert not hasattr(config.Config, "DELEGATION_DISCOUNT_ENABLED")
+
+        monkeypatch.setenv("VAULT_DISCOUNT_BILLING_ENABLED", "true")
+        try:
+            importlib.reload(config)
+            assert config.Config.VAULT_DISCOUNT_BILLING_ENABLED is True
+        finally:
+            # Never leave a reloaded Config with billing switched on behind.
+            monkeypatch.delenv("VAULT_DISCOUNT_BILLING_ENABLED", raising=False)
+            importlib.reload(config)
+        assert config.Config.VAULT_DISCOUNT_BILLING_ENABLED is False
 
     def test_is_testing_detection_with_testing_env(self, monkeypatch):
         """Test testing environment detection with APP_ENV=testing"""
@@ -723,3 +768,36 @@ class TestEnabledProvidersRoster:
             {"openai", "anthropic", "xai", "moonshot"}
         )
         assert config.Config.ENABLED_PROVIDERS_EXPLICIT is True
+
+
+@pytest.mark.parametrize(
+    "raw, ids, everyone",
+    [
+        ("", frozenset(), False),
+        ("10", frozenset({10}), False),
+        (" 10 , 37 ", frozenset({10, 37}), False),
+        ("*", frozenset(), True),
+        ("12a", frozenset(), False),  # a typo admits nobody, not everybody
+        ("10,*", frozenset({10}), False),  # "*" counts only when it stands alone
+        ("0,-3,4.5", frozenset(), False),
+        # Only ASCII digits count: other Unicode digits are ignored, never an
+        # import error.
+        ("²", frozenset(), False),
+        ("１０", frozenset(), False),
+        ("7,²,１０", frozenset({7}), False),
+    ],
+)
+def test_discount_pilot_setting_is_parsed_strictly(monkeypatch, raw, ids, everyone):
+    import importlib
+    import sys
+
+    saved = sys.modules.get("src.config.config")
+    monkeypatch.setenv("VAULT_DISCOUNT_PILOT_USER_IDS", raw)
+    try:
+        sys.modules.pop("src.config.config", None)
+        config = importlib.import_module("src.config.config")
+        assert config.Config.VAULT_DISCOUNT_PILOT_USER_IDS == ids
+        assert config.Config.VAULT_DISCOUNT_ALL_ACCOUNTS is everyone
+    finally:
+        if saved is not None:
+            sys.modules["src.config.config"] = saved

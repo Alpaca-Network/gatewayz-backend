@@ -5,7 +5,6 @@ Tracks all credit additions and deductions with full audit trail
 """
 
 import logging
-import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -101,13 +100,6 @@ _METADATA_ALLOWED_KEYS = frozenset(
         "reinstated_owed",
         "topup_fee_rate",
         "topup_fee",
-        # Staking rewards (src/services/staking_rewards.py) -- daily WAYZ
-        # staking payout metadata.
-        "wallet",
-        "reward_date",
-        "staked_amount_wei",
-        "rate_id",
-        "capped",
     }
 )
 
@@ -146,28 +138,10 @@ class TransactionType:
     SUBSCRIPTION_CANCELLATION = "subscription_cancellation"  # Allowance forfeited on cancel
     SUBSCRIPTION_UPGRADE = "subscription_upgrade"  # Allowance reset on tier upgrade
     SUBSCRIPTION_DOWNGRADE = "subscription_downgrade"  # Allowance reset on tier downgrade
-    STAKING_REWARD = "staking_reward"  # Daily WAYZ staking payout (inference credits)
-    HOLDINGS_REWARD = "holdings_reward"  # Daily payout for tokens held in a proven wallet
-    DELEGATION_REWARD = "delegation_reward"  # Daily inference allowance for delegated stake
-
-
-# Fixed namespace for deterministic ledger keys of reward grants. Never change
-# it: a different namespace would mint new keys for already-paid days.
-_REWARD_REQUEST_NAMESPACE = uuid.UUID("5f0d2c1e-8b7a-4c3d-9e21-6a4b7c8d9e10")
-
-
-def reward_request_uuid(key: str) -> str:
-    """Deterministic UUID for a reward grant's ledger ``request_id``.
-
-    ``credit_transactions.request_id`` (and ``atomic_add_credits.p_request_id``)
-    are UUID columns. Passing a readable key such as
-    ``"holdings_reward:<wallet>:<date>"`` makes the atomic RPC reject the call
-    and the legacy fallback credit the balance before its ledger insert fails,
-    so the accrual stays pending and is paid again on the next run. The same
-    ``key`` always maps to the same UUID, which keeps the ledger's unique index
-    an idempotency guard.
-    """
-    return str(uuid.uuid5(_REWARD_REQUEST_NAMESPACE, key))
+    # Retired: nothing writes this type any more (the rate-table staking
+    # rewards program and the emission staker share, removed 2026-11-25).
+    # The value is kept because historical ledger rows may carry it.
+    STAKING_REWARD = "staking_reward"
 
 
 def get_transaction_by_request_id(request_id: str) -> dict[str, Any] | None:
@@ -581,16 +555,24 @@ def add_credits(
                 .execute()
             )
         else:
-            user_result = (
-                client.table("users")
-                .select("id, purchased_credits, subscription_allowance")
-                .eq("api_key", api_key)
-                .execute()
-            )
+            # api_keys_new by key_hash first, then the legacy users.api_key
+            # column behind API_KEY_PLAINTEXT_FALLBACK.
+            from src.db.api_key_lookup import resolve_user_id
 
-        if not user_result.data:
+            resolved_id = resolve_user_id(client, api_key) if api_key else None
+            user_result = None
+            if resolved_id is not None:
+                user_result = (
+                    client.table("users")
+                    .select("id, purchased_credits, subscription_allowance")
+                    .eq("id", resolved_id)
+                    .execute()
+                )
+
+        if not user_result or not user_result.data:
             logger.error(
-                f"User not found for {'user_id: ' + str(user_id) if user_id else 'API key: ' + api_key[:15] + '...'}"
+                "User not found for %s",
+                f"user_id: {user_id}" if user_id else "API key (not shown)",
             )
             return False
 

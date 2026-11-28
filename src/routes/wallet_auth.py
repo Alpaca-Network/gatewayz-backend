@@ -27,16 +27,18 @@ from src.config.config import Config
 from src.config.redis_config import get_redis_client
 from src.db.api_keys import create_api_key, get_user_api_keys, update_api_key
 from src.db.user_wallets import (
+    count_evm_wallets,
     count_wallets,
     get_wallet,
     get_wallets_for_user,
+    is_evm_wallet,
     link_wallet,
     unlink_wallet,
     wallet_namespace,
 )
 from src.routes.auth import _generate_unique_username, _handle_existing_user
 from src.schemas import AuthMethod, PrivyAuthRequest, PrivyAuthResponse, PrivyUserData
-from src.security.deps import get_user_id
+from src.security.deps import get_account_owner_id, get_user_id
 from src.security.siwe import SIWE_MESSAGE_TTL_SECONDS, build_siwe_message
 from src.security.wallet_signature import recover_wallet_address
 from src.services.auth_rate_limiting import AuthRateLimitType, check_auth_rate_limit, get_client_ip
@@ -279,45 +281,6 @@ def _wallet_login_existing_user(
     return response
 
 
-def _pay_pending_staking_rewards(address: str, user_id: int) -> None:
-    """A wallet just got linked -- pay any staking rewards that accrued
-    while it was unlinked (src/services/staking_rewards.py). Lazy import +
-    never raises, same convention as src/routes/auth.py's identical
-    helper: a signup/link request must never fail because of a
-    staking-rewards side effect."""
-    try:
-        from src.services.staking_rewards import pay_pending_for_wallet
-
-        pay_pending_for_wallet(address, user_id)
-    except Exception as e:
-        logger.warning("staking_rewards.pay_pending_for_wallet failed for %s: %s", address, e)
-
-
-def _pay_pending_holdings_rewards(address: str, user_id: int) -> None:
-    """A wallet just got linked -- pay any holdings rewards that accrued
-    while it was unlinked (src/services/holdings/rewards.py). Lazy import +
-    never raises, same convention as the helper above: a signup/link
-    request must never fail because of a rewards side effect."""
-    try:
-        from src.services.holdings.rewards import pay_pending_holdings_for_wallet
-
-        pay_pending_holdings_for_wallet(address, user_id)
-    except Exception as e:
-        logger.warning("holdings.pay_pending_holdings_for_wallet failed for %s: %s", address, e)
-
-
-def _pay_pending_delegation_rewards(address: str, user_id: int) -> None:
-    """A wallet just got linked -- pay any delegated-staking allowance that
-    accrued while it was unlinked (src/services/delegation/rewards.py). Lazy
-    import + never raises, same convention as the helpers above."""
-    try:
-        from src.services.delegation.rewards import pay_pending_delegation_for_wallet
-
-        pay_pending_delegation_for_wallet(address, user_id)
-    except Exception as e:
-        logger.warning("delegation.pay_pending_delegation_for_wallet failed: %s", e)
-
-
 def _wallet_signup_new_user(
     address: str,
     background_tasks: BackgroundTasks,  # noqa: ARG001 -- kept for signature symmetry
@@ -371,10 +334,6 @@ def _wallet_signup_new_user(
         logger.error(
             "Wallet signup: user %s created but linking wallet %s failed", user_id, address
         )
-    else:
-        _pay_pending_staking_rewards(address, user_id)
-        _pay_pending_holdings_rewards(address, user_id)
-        _pay_pending_delegation_rewards(address, user_id)
 
     return PrivyAuthResponse(
         success=True,
@@ -427,7 +386,7 @@ async def wallet_verify(
 @router.post("/auth/wallet/link/nonce", tags=["wallet_auth"])
 async def wallet_link_nonce(
     body: WalletNonceRequest,
-    user_id: int = Depends(get_user_id),
+    user_id: int = Depends(get_account_owner_id),
     _rl: None = Depends(wallet_link_nonce_rl),
 ) -> dict[str, Any]:
     redis_client = _require_redis()
@@ -456,7 +415,7 @@ def _wallet_view(row: dict[str, Any]) -> dict[str, Any]:
 @router.post("/auth/wallet/link", tags=["wallet_auth"])
 async def wallet_link(
     body: WalletSignatureRequest,
-    user_id: int = Depends(get_user_id),
+    user_id: int = Depends(get_account_owner_id),
     _rl: None = Depends(wallet_link_rl),
 ) -> dict[str, Any]:
     redis_client = _require_redis()
@@ -487,9 +446,6 @@ async def wallet_link(
             raise HTTPException(status_code=409, detail="wallet_linked_to_other_account")
         raise HTTPException(status_code=500, detail="wallet_link_failed")
 
-    _pay_pending_staking_rewards(body.wallet_address, user_id)
-    _pay_pending_holdings_rewards(body.wallet_address, user_id)
-    _pay_pending_delegation_rewards(body.wallet_address, user_id)
     return {"success": True, "data": {"wallet": _wallet_view(wallet_row)}}
 
 
@@ -505,7 +461,7 @@ def _normalize_linked_address(value: str) -> str:
     src/routes/wallet_auth_cardano.py). Raises ValueError otherwise."""
     lowered = value.lower() if isinstance(value, str) else value
     if isinstance(lowered, str) and lowered.startswith(("stake1", "stake_test1")):
-        from src.services.delegation.cip8 import Cip8VerificationError, parse_stake_address
+        from src.services.wallet.cip8 import Cip8VerificationError, parse_stake_address
 
         try:
             # Testnet allowed: removing a link is never a privilege.
@@ -518,7 +474,7 @@ def _normalize_linked_address(value: str) -> str:
 
 @router.delete("/auth/wallets/{wallet_address}", tags=["wallet_auth"])
 async def unlink_wallet_route(
-    wallet_address: str, user_id: int = Depends(get_user_id)
+    wallet_address: str, user_id: int = Depends(get_account_owner_id)
 ) -> dict[str, Any]:
     try:
         address = _normalize_linked_address(wallet_address)
@@ -539,9 +495,14 @@ async def unlink_wallet_route(
     user = users_module.get_user_by_id(user_id)
     if user is None:
         raise HTTPException(status_code=503, detail="temporarily_unavailable")
-    if user.get("auth_method") == AuthMethod.WALLET.value and count_wallets(user_id) <= 1:
-        # This is the only wallet AND the only way to authenticate this
-        # account -- unlinking it would lock the owner out.
+    if (
+        user.get("auth_method") == AuthMethod.WALLET.value
+        and is_evm_wallet(existing)
+        and count_evm_wallets(user_id) <= 1
+    ):
+        # This is the only EVM wallet, and EVM wallets are the only way this
+        # account signs in (a Cardano stake address never signs in), so
+        # unlinking it would lock the owner out.
         raise HTTPException(status_code=400, detail="last_auth_method")
 
     if not unlink_wallet(user_id, address):

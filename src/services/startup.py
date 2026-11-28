@@ -784,6 +784,14 @@ async def lifespan(app):
     except Exception as e:
         logger.warning(f"Failed to start Verify poller: {e}")
 
+    # Job cost dispute poller (CostDispute on GenLayer); no-op unless configured.
+    try:
+        from src.services.scheduled_sync import start_dispute_poller
+
+        start_dispute_poller()
+    except Exception as e:
+        logger.warning(f"Failed to start dispute poller: {e}")
+
     # Start data retention cleanup (gatewayz-backend M3, threat model L11)
     try:
         from src.services.scheduled_sync import start_retention_scheduler
@@ -793,6 +801,17 @@ async def lifespan(app):
     except Exception as e:
         logger.warning(f"Failed to start retention cleanup scheduler: {e}")
         # Don't fail startup if retention cleanup fails to start
+
+    # Keep the IP country database for wallet linking up to date (only when
+    # WALLET_LINK_IP_COUNTRY_DB_URL and WALLET_LINK_IP_COUNTRY_DB_PATH are set).
+    try:
+        from src.services.wallet.ip_country_fetch import fetch_configured, run_forever
+
+        if all(fetch_configured()):
+            _create_background_task(run_forever(), name="ip_country_db_refresh")
+            logger.info("IP country database refresh started")
+    except Exception as e:
+        logger.warning(f"Failed to start IP country database refresh: {e}")
 
     # Start WAYZ staking on-chain sync (gatewayz-backend#2244)
     try:
@@ -813,44 +832,6 @@ async def lifespan(app):
     except Exception as e:
         logger.warning(f"Failed to start usage anchor scheduler: {e}")
         # Don't fail startup if usage anchoring fails to start
-
-    # Start daily staking rewards job (gatewayz-backend staking rewards --
-    # boss's rule: WAYZ stakers are paid in inference credits)
-    try:
-        from src.services.scheduled_sync import start_staking_rewards_scheduler
-
-        start_staking_rewards_scheduler()
-        logger.info("Staking rewards service initialized")
-    except Exception as e:
-        logger.warning(f"Failed to start staking rewards scheduler: {e}")
-        # Don't fail startup if staking rewards scheduler fails to start
-
-    # Start the holdings-rewards jobs -- the observation sweep (several
-    # times a day) and the daily accrual. Both always start and no-op while
-    # HOLDINGS_REWARDS_ENABLED is off, so the ops page shows them as off
-    # rather than missing.
-    try:
-        from src.services.scheduled_sync import (
-            start_holdings_rewards_scheduler,
-            start_holdings_snapshots_scheduler,
-        )
-
-        start_holdings_snapshots_scheduler()
-        start_holdings_rewards_scheduler()
-        logger.info("Holdings rewards service initialized")
-    except Exception as e:
-        logger.warning(f"Failed to start holdings rewards schedulers: {e}")
-        # Don't fail startup if the holdings schedulers fail to start
-
-    # Delegated staking jobs (measurement sweep, reconciliation, accrual) --
-    # always start; no-op while DELEGATED_STAKING_ENABLED is off.
-    try:
-        from src.services.scheduled_sync import start_delegation_scheduler
-
-        start_delegation_scheduler()
-        logger.info("Delegated staking service initialized")
-    except Exception as e:
-        logger.warning(f"Failed to start delegation scheduler: {e}")
 
     # Start the daily emission_epoch job (Chutes-style WAYZ emission
     # rewards, gatewayz-backend tokenomics) -- always starts; no-ops
@@ -1068,9 +1049,14 @@ async def lifespan(app):
 
     # Stop scheduled model sync (Phase 3 - Issue #996)
     try:
-        from src.services.scheduled_sync import stop_scheduler, stop_verify_poller
+        from src.services.scheduled_sync import (
+            stop_dispute_poller,
+            stop_scheduler,
+            stop_verify_poller,
+        )
 
         stop_verify_poller()
+        stop_dispute_poller()
 
         stop_scheduler()
         logger.info("Scheduled model sync service stopped")
@@ -1121,37 +1107,6 @@ async def lifespan(app):
         logger.info("Usage anchor service stopped")
     except Exception as e:
         logger.warning(f"Usage anchor shutdown warning: {e}")
-
-    # Stop daily staking rewards job
-    try:
-        from src.services.scheduled_sync import stop_staking_rewards_scheduler
-
-        stop_staking_rewards_scheduler()
-        logger.info("Staking rewards service stopped")
-    except Exception as e:
-        logger.warning(f"Staking rewards shutdown warning: {e}")
-
-    # Stop the holdings-rewards jobs
-    try:
-        from src.services.scheduled_sync import (
-            stop_holdings_rewards_scheduler,
-            stop_holdings_snapshots_scheduler,
-        )
-
-        stop_holdings_snapshots_scheduler()
-        stop_holdings_rewards_scheduler()
-        logger.info("Holdings rewards service stopped")
-    except Exception as e:
-        logger.warning(f"Holdings rewards shutdown warning: {e}")
-
-    # Stop the delegated staking jobs
-    try:
-        from src.services.scheduled_sync import stop_delegation_scheduler
-
-        stop_delegation_scheduler()
-        logger.info("Delegated staking service stopped")
-    except Exception as e:
-        logger.warning(f"Delegated staking shutdown warning: {e}")
 
     # Stop the emission epoch job
     try:

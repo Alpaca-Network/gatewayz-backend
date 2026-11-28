@@ -1,23 +1,26 @@
-"""DB access for the inference discount -- inference_discount_balances and
-inference_discount_ledger (supabase/migrations/
-20261011120000_delegation_reward_share_discount.sql).
+"""DB access for the discount credits balance -- inference_discount_balances,
+inference_discount_ledger and inference_discount_holds (supabase/migrations/
+20261011120000_delegation_reward_share_discount.sql; the tables and SQL
+functions keep their historical names).
 
-Every balance change goes through one of the SQL functions (discount_apply,
-discount_reverse, discount_adjust; discount_grant via
-delegation_grant_attribution), each of which takes the account's balance row
-lock and is idempotent on a UUID request_id. Nothing here reads a balance and
-writes it back.
+Every balance or hold change goes through one of the SQL functions
+(discount_grant, discount_hold, discount_apply, discount_reverse,
+discount_release), each of which takes the account's balance row lock and is
+idempotent on a UUID request_id. Nothing here reads a balance and writes it
+back.
 
 Two conventions, chosen per caller:
 
 * the billing calls (:func:`hold_discount`, :func:`apply_discount`,
-  :func:`reverse_discount`) RAISE
-  :class:`DiscountUnavailableError` on any failure. Billing must know the
-  call failed so it charges full price (fail open to full price); a silent 0
-  would be indistinguishable from "no balance", which is fine, but a silent
-  0 from a call that DID apply would double-charge.
-* the reads return a safe default (None / empty) and log, like
-  src/db/delegation.py.
+  :func:`reverse_discount`, :func:`release_discount`) RAISE
+  :class:`DiscountUnavailableError` on any failure, so billing knows the call
+  failed rather than reading it as "nothing drawn". On an apply error billing
+  retries the idempotent call once; if that fails too it reverses the
+  request's draw (in case the failed call did draw) and charges the list
+  price (src/services/discount_credits/billing.py::apply_for_request).
+* :func:`find_use` (read by refunds) raises the same way.
+* the other reads and :func:`grant_discount` return a safe default (None /
+  empty) and log.
 """
 
 from __future__ import annotations
@@ -27,12 +30,20 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from src.config.supabase_config import get_supabase_client
-from src.db.delegation import _rpc_payload, _select_all
 
 logger = logging.getLogger(__name__)
 
 _BALANCES_TABLE = "inference_discount_balances"
 _LEDGER_TABLE = "inference_discount_ledger"
+
+
+def _rpc_payload(data: Any) -> dict[str, Any] | None:
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if isinstance(data, dict) and len(data) == 1 and not data.get("status"):
+        # Some PostgREST versions wrap a scalar jsonb return as {fn_name: value}.
+        data = next(iter(data.values()))
+    return data if isinstance(data, dict) else None
 
 
 class DiscountUnavailableError(Exception):
@@ -66,9 +77,17 @@ def apply_discount(
     request_id: str,
     metadata: dict[str, Any] | None = None,
 ) -> Decimal:
-    """Draw min(cost x d, balance) for one billed request (supabase function
-    discount_apply). Idempotent on `request_id`: a repeat returns what the
-    first call applied. Raises DiscountUnavailableError on any failure."""
+    """Draw the discount for one billed request (supabase function
+    discount_apply):
+
+        least(trunc(cost x d, 6),
+              balance - other live holds,
+              greatest(own live hold, daily cap - used today - other live holds))
+
+    "Own live hold" is this account's unexpired hold for `request_id`, so a
+    cap lowered after the hold was placed never shrinks it. Settles (deletes)
+    that hold. Idempotent on `request_id`: a repeat returns what the first
+    call applied. Raises DiscountUnavailableError on any failure."""
     try:
         client = get_supabase_client()
         result = client.rpc(
@@ -94,9 +113,14 @@ def hold_discount(
     ttl_seconds: int,
 ) -> Decimal:
     """Reserve, at pre-check time, the discount a request will draw
-    (supabase function discount_hold): min(trunc(estimate x d, 6), balance
-    minus every other live hold), for `ttl_seconds`. Idempotent on
-    `request_id`. Raises DiscountUnavailableError on any failure."""
+    (supabase function discount_hold):
+
+        least(trunc(estimate x d, 6),
+              balance - every live hold of the account,
+              daily cap - used today - every live hold of the account)
+
+    for `ttl_seconds`. Idempotent on `request_id` (a repeat returns the
+    existing hold). Raises DiscountUnavailableError on any failure."""
     try:
         client = get_supabase_client()
         result = client.rpc(
@@ -126,31 +150,94 @@ def reverse_discount(request_id: str) -> Decimal:
     return _scalar(result.data)
 
 
-def adjust_discount(
-    user_id: int,
-    amount: Decimal,
-    request_id: str,
-    reason: str,
-    admin_user_id: int | None,
-) -> dict[str, Any] | None:
-    """An admin correction (supabase function discount_adjust): signed,
-    never below zero, idempotent on `request_id`. Returns {status,
-    amount_usd?, balance_after?}; None on failure."""
+def release_discount(request_id: str, user_id: int) -> Decimal:
+    """Free this account's hold for a request that ended without being billed
+    (supabase function discount_release). Returns the amount the live hold
+    reserved; 0 when there was none (already settled, expired, never placed,
+    or held by another account, which is left alone). Never changes a
+    balance. Raises DiscountUnavailableError on any failure."""
     try:
         client = get_supabase_client()
         result = client.rpc(
-            "discount_adjust",
+            "discount_release", {"p_request_id": request_id, "p_user_id": user_id}
+        ).execute()
+    except Exception as e:  # noqa: BLE001
+        raise DiscountUnavailableError(f"discount_release failed: {type(e).__name__}") from None
+    return _scalar(result.data)
+
+
+def find_use(request_id: str) -> dict[str, Any] | None:
+    """The discount `use` ledger row a billed request wrote, or None when it
+    drew no discount. Raises DiscountUnavailableError when the lookup fails,
+    so a refund can tell "no discount" from "do not know"."""
+    try:
+        client = get_supabase_client()
+        result = (
+            client.table(_LEDGER_TABLE)
+            .select("id, user_id, amount_usd, created_at")
+            .eq("request_id", request_id)
+            .eq("kind", "use")
+            .limit(1)
+            .execute()
+        )
+    except Exception as e:  # noqa: BLE001
+        raise DiscountUnavailableError(f"discount use lookup failed: {type(e).__name__}") from None
+    rows = result.data or []
+    return rows[0] if rows and isinstance(rows[0], dict) else None
+
+
+def grant_discount(
+    user_id: int,
+    amount_usd: Decimal,
+    request_id: str,
+    ref: str,
+) -> dict[str, Any] | None:
+    """Add discount credits to an account (supabase function discount_grant).
+
+    In production, discount credits may only be granted by the vault mirror
+    job from on-chain mints. Tests and a developer-run script may call this
+    directly.
+
+    Idempotent on `request_id` (a UUID): a repeat adds nothing and returns
+    the first grant's amount with status 'exists'. `amount_usd` is in USD of
+    list price, truncated to 6 dp by the SQL; a non-positive amount returns
+    status 'invalid'. `ref` is a short label stored on the ledger row.
+    Returns {status, amount_usd?, balance_after?}; None on failure."""
+    try:
+        client = get_supabase_client()
+        result = client.rpc(
+            "discount_grant",
             {
                 "p_user_id": user_id,
-                "p_amount": str(amount),
+                "p_amount": str(amount_usd),
                 "p_request_id": request_id,
-                "p_reason": reason,
-                "p_admin_user_id": admin_user_id,
+                "p_ref": ref,
+                "p_metadata": {},
             },
         ).execute()
         return _rpc_payload(result.data)
     except Exception as e:
-        logger.warning(f"discount_adjust failed for user {user_id}: {type(e).__name__}")
+        logger.warning(f"discount_grant failed for user {user_id}: {type(e).__name__}")
+        return None
+
+
+def set_daily_cap(user_id: int, cap_usd: Decimal) -> dict[str, Any] | None:
+    """Set the account's daily cap on discount credits use, in USD (supabase
+    function discount_set_daily_cap).
+
+    Lowering applies at once. Raising applies 24 hours after this call
+    (next_daily_cap_at), so a raise can never be spent the day it is made.
+    Returns {status: set | scheduled | invalid, daily_cap_usd?,
+    next_daily_cap_usd?, next_daily_cap_from?, next_daily_cap_at?}; None on
+    failure."""
+    try:
+        client = get_supabase_client()
+        result = client.rpc(
+            "discount_set_daily_cap", {"p_user_id": user_id, "p_cap": str(cap_usd)}
+        ).execute()
+        return _rpc_payload(result.data)
+    except Exception as e:
+        logger.warning(f"discount_set_daily_cap failed for user {user_id}: {type(e).__name__}")
         return None
 
 
@@ -162,16 +249,6 @@ def get_balance(user_id: int) -> dict[str, Any] | None:
         return (result.data or [None])[0]
     except Exception as e:
         logger.warning(f"inference_discount_balances lookup failed for user {user_id}: {e}")
-        return None
-
-
-def list_balances() -> list[dict[str, Any]] | None:
-    """Every balance row. None on a failed read, so a total can never be
-    reported from a partial listing."""
-    try:
-        return _select_all(lambda c: c.table(_BALANCES_TABLE).select("*").order("user_id"))
-    except Exception as e:
-        logger.warning(f"inference_discount_balances listing failed: {e}")
         return None
 
 

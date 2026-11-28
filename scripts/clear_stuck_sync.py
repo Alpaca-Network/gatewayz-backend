@@ -2,13 +2,22 @@
 """
 Clear the stuck sync from our test run
 """
+import os
 
 from datetime import datetime
 from supabase import create_client, Client
 
 STAGING_URL = "https://ynleroehyrmaafkgjgmr.supabase.co"
-STAGING_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlubGVyb2VoeXJtYWFma2dqZ21yIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc1OTY4Nzc3OSwiZXhwIjoyMDc1MjYzNzc5fQ.kIehmSJC9EX86rkhCbhzX6ZHiTfQO7k6ZM2wU4e6JNs"
+STAGING_KEY = os.environ["STAGING_KEY"]
 
+# supabase-py 2.12 rejects the new sb_secret_ keys unless this shim runs first.
+import pathlib as _pathlib
+import sys as _sys
+
+_sys.path.append(str(_pathlib.Path(__file__).resolve().parents[1]))
+from src.config.supabase_compat import allow_new_api_keys  # noqa: E402
+
+allow_new_api_keys()
 supabase: Client = create_client(STAGING_URL, STAGING_KEY)
 
 # Find all in_progress syncs

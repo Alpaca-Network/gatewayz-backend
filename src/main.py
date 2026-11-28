@@ -428,7 +428,9 @@ def create_app() -> FastAPI:
     logger.info("  [OK] Parsed metrics endpoint at /api/metrics/parsed")
 
     # ==================== Sentry Debug Endpoint ====================
-    if Config.SENTRY_ENABLED and Config.SENTRY_DSN:
+    # Never registered in production: it raises on demand and floods Sentry.
+    # The handler re-checks at request time and answers 404 there as well.
+    if Config.SENTRY_ENABLED and Config.SENTRY_DSN and not Config.IS_PRODUCTION:
 
         @app.get("/sentry-debug", tags=["monitoring"], include_in_schema=False)
         async def trigger_sentry_error(raise_exception: bool = False):
@@ -437,6 +439,9 @@ def create_app() -> FastAPI:
             When raise_exception is False (default) it will capture the error with Sentry but return HTTP 200.
             Pass raise_exception=true to surface the exception for full end-to-end testing.
             """
+            if Config.IS_PRODUCTION:
+                raise HTTPException(status_code=404, detail="Not Found")
+
             import sentry_sdk
 
             # Send test logs to Sentry
@@ -503,6 +508,8 @@ def create_app() -> FastAPI:
         ("price_sheets", "Price Sheets"),
         # Opt-in, encrypted, 72 h dispute content vault for job usage lines.
         ("dispute_content", "Dispute Content Vault"),
+        # Customer cost disputes on job usage lines, judged by CostDispute on GenLayer.
+        ("job_disputes", "Job Cost Disputes"),
         ("verify", "Gatewayz Verify (GenLayer)"),
         ("webhooks", "Outbound Webhooks"),
     ]
@@ -523,6 +530,8 @@ def create_app() -> FastAPI:
         ("system", "System & Health"),  # Cache management and health monitoring
         ("root", "Root/Home"),
         ("auth", "Authentication"),
+        # One-time codes for www -> beta sign-in handoff (no credentials in URLs).
+        ("session_transfer", "Session Transfer Codes"),
         ("users", "User Management"),
         ("api_keys", "API Key Management"),
         ("admin", "Admin Operations"),
@@ -533,6 +542,10 @@ def create_app() -> FastAPI:
             "Admin Staff Management",
         ),  # Phase A2 -- superadmin-gated staff CRUD + invites
         ("admin_audit", "Admin Audit Log"),  # Phase A3 -- GET /admin/audit
+        # Superadmin user actions for the panel (edit, soft-delete, paid credits,
+        # status, tier, plan, trial) plus the system rate-limit config and the
+        # Hugging Face cache refresh.
+        ("admin_user_actions", "Admin User Actions"),
         (
             "admin_coupons",
             "Admin Coupons Management",
@@ -549,6 +562,7 @@ def create_app() -> FastAPI:
         ("rate_limits", "Rate Limiting"),
         ("ip_whitelist", "IP Whitelist Management"),  # Admin IP whitelist management
         ("payments", "Stripe Payments"),
+        ("billing_card", "Saved Card and Auto Top-Up"),  # behind CARD_AUTO_TOPUP_ENABLED
         ("chat_history", "Chat History"),
         ("share", "Chat Share Links"),  # Shareable chat links
         (
@@ -580,29 +594,17 @@ def create_app() -> FastAPI:
             "WAYZ Testnet Faucet",
         ),  # Testnet WAYZ claim (gatewayz-backend#2245)
         (
-            "staking",
-            "WAYZ Staking",
-        ),  # Public staking read API (supports gatewayz-backend#2246)
-        (
-            "admin_staking",
-            "Admin Staking Rewards",
-        ),  # Reward-rate control + manual runs (gatewayz-backend staking rewards)
-        (
-            "holdings",
-            "Holdings Rewards",
-        ),  # Credits for tokens held in a proven wallet + admin rate/registry control
-        (
             "wallet_auth",
             "Wallet Auth",
         ),  # SIWE wallet sign-in/sign-up + linking (gatewayz-backend#2249-#2252)
         (
             "wallet_auth_cardano",
             "Cardano Wallet Link",
-        ),  # CIP-30 signData stake-address linking (delegated staking)
+        ),  # CIP-30 signData stake-address linking + POST /wallet/eligibility
         (
-            "delegation",
-            "Delegated Staking",
-        ),  # Inference allowance for stake delegated to the Gatewayz vault / pool
+            "discount_credits",
+            "Discount Credits",
+        ),  # GET /discount-credits: the caller's discount credits balance
         (
             "gpu",
             "GPU Marketplace",

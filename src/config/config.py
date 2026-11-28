@@ -227,52 +227,6 @@ class Config:
     USAGE_ANCHOR_SWEEP_INTERVAL_MINUTES = int(
         _get_env_var("USAGE_ANCHOR_SWEEP_INTERVAL_MINUTES", "10")
     )
-    # Staking rewards (gatewayz-backend staking rewards, boss's rule: WAYZ
-    # stakers are paid in inference credits; providers who offer inference
-    # are paid in ETH on Base -- see PROVIDER_PAYOUT_ASSET below).
-    # Off by default -- flips on in prod once the boss confirms the rate
-    # table (see supabase/migrations/20260911120000_staking_rewards.sql's
-    # tiny placeholder values) and docs/staking/REWARDS.md.
-    STAKING_REWARDS_ENABLED = _get_env_var("STAKING_REWARDS_ENABLED", "false").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    STAKING_REWARDS_DAILY_CAP_CREDITS = float(
-        _get_env_var("STAKING_REWARDS_DAILY_CAP_CREDITS", "50.0")
-    )
-    STAKING_REWARDS_MIN_CREDITS = float(_get_env_var("STAKING_REWARDS_MIN_CREDITS", "0.0001"))
-    # Daily cron time (UTC) the job runs at -- see
-    # src/services/scheduled_sync.py::start_staking_rewards_scheduler.
-    STAKING_REWARDS_CRON_HOUR_UTC = int(_get_env_var("STAKING_REWARDS_CRON_HOUR_UTC", "0"))
-    STAKING_REWARDS_CRON_MINUTE_UTC = int(_get_env_var("STAKING_REWARDS_CRON_MINUTE_UTC", "20"))
-
-    # Holdings rewards: pay inference credits for *holding* supported top-20
-    # tokens in a wallet the user has proven they control. Strictly
-    # non-custodial -- we only ever READ balances over public RPC, we never
-    # take deposits and never sign or send a transaction.
-    #
-    # One RPC URL per supported EVM chain. Defaults are public endpoints so a
-    # fresh environment works without configuration; production should point
-    # these at a paid provider, since public endpoints rate-limit and a
-    # rate-limited chain is reported as a *failed* read (never a zero balance).
-    #
-    # Precedence per chain (src/services/holdings/chains.py): an explicit
-    # <CHAIN>_RPC_URL that differs from the public default below, then an
-    # Alchemy URL derived from ALCHEMY_API_KEY, then the public default. A
-    # transport failure on the chosen endpoint is retried on the public
-    # endpoints before the chain is declared unread. The key is a secret: it
-    # is never logged, and RPC URLs are redacted from every error message.
-    ALCHEMY_API_KEY = _get_env_var("ALCHEMY_API_KEY")
-    ETHEREUM_RPC_URL = _get_env_var("ETHEREUM_RPC_URL", "https://ethereum-rpc.publicnode.com")
-    BNB_CHAIN_RPC_URL = _get_env_var("BNB_CHAIN_RPC_URL", "https://bsc-dataseed.binance.org")
-    # Mainnet C-Chain -- distinct from AVALANCHE_FUJI_RPC_URL (testnet, WAYZ staking).
-    AVALANCHE_RPC_URL = _get_env_var("AVALANCHE_RPC_URL", "https://api.avax.network/ext/bc/C/rpc")
-    BASE_RPC_URL = _get_env_var("BASE_RPC_URL", "https://mainnet.base.org")
-    # polygon-rpc.com started answering 401 (key required), which failed every
-    # holdings sweep: one unreadable chain skips the whole wallet.
-    POLYGON_RPC_URL = _get_env_var("POLYGON_RPC_URL", "https://polygon-bor-rpc.publicnode.com")
-    ARBITRUM_RPC_URL = _get_env_var("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc")
     # v2 job usage lines for cost disputes (src/services/job_usage_v2.py). Ships
     # dark: migration 20261023000000 must be applied BEFORE this is turned on, or
     # the new append_job_usage arguments fail and job usage lines are lost.
@@ -296,112 +250,126 @@ class Config:
     }
     DISPUTE_VAULT_KEYS = _get_env_var("DISPUTE_VAULT_KEYS", "")
     DISPUTE_VAULT_PUBLIC_BASE = _get_env_var("DISPUTE_VAULT_PUBLIC_BASE", "https://api.gatewayz.ai")
-    # Ships dark, exactly like STAKING_REWARDS_ENABLED did -- the schema, jobs
-    # and endpoints land inert until the rates/caps are a confirmed product
-    # decision.
-    HOLDINGS_REWARDS_ENABLED = _get_env_var("HOLDINGS_REWARDS_ENABLED", "false").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    # A USD price older than this is treated as unusable and the token is
-    # skipped for that run (fail closed) rather than valued at a stale price.
-    HOLDINGS_PRICE_MAX_STALENESS_SECONDS = int(
-        _get_env_var("HOLDINGS_PRICE_MAX_STALENESS_SECONDS", "900")
-    )
-    # Balance snapshots taken per UTC day; the day's reward is computed from
-    # these samples rather than one instant, so a momentary top-up can't game it.
-    HOLDINGS_SNAPSHOTS_PER_DAY = int(_get_env_var("HOLDINGS_SNAPSHOTS_PER_DAY", "4"))
-    # Sybil brake: wallets younger than this many days earn nothing.
-    HOLDINGS_MIN_WALLET_AGE_DAYS = int(_get_env_var("HOLDINGS_MIN_WALLET_AGE_DAYS", "3"))
-    # Distinct observation sweeps a wallet must have on a day before that day
-    # can be paid. "Lowest balance of the day" only resists farming if the day
-    # has more than one reading -- with a single recorded sweep the minimum is
-    # just that one moment, which is precisely the hole the rule exists to
-    # close. A wallet can legitimately end a day with one sweep, since the
-    # sweep drops a whole batch on an incomplete chain read or a missing
-    # price, so this is a real case and not a hypothetical one. Effective
-    # value is clamped to [1, HOLDINGS_SNAPSHOTS_PER_DAY]: requiring more
-    # sweeps than are ever taken would pay nobody.
-    HOLDINGS_MIN_SNAPSHOT_BATCHES_PER_DAY = int(
-        _get_env_var("HOLDINGS_MIN_SNAPSHOT_BATCHES_PER_DAY", "2")
-    )
-    # Holdings rewards are capped by what the account actually spent on
-    # inference: the programme exists to convert token holders into customers,
-    # so holding alone earns nothing. Multiplier 1.0 means "earn at most what
-    # you spent"; the lookback smooths lumpy usage, since nobody runs
-    # inference every single day. Set HOLDINGS_USAGE_MATCH_ENABLED=false to
-    # pay purely for holdings, which buys a wallet balance rather than a user.
-    HOLDINGS_USAGE_MATCH_ENABLED = _get_env_var("HOLDINGS_USAGE_MATCH_ENABLED", "true").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    # Parsed defensively: a typo in either of these must not take the whole
-    # app down at import, and the safe fallback for a payout multiplier is the
-    # documented default rather than a crash or an accidental zero.
-    HOLDINGS_USAGE_MATCH_MULTIPLIER = _decimal_env("HOLDINGS_USAGE_MATCH_MULTIPLIER", "1.0")
-    HOLDINGS_USAGE_LOOKBACK_DAYS = _int_env("HOLDINGS_USAGE_LOOKBACK_DAYS", 7)
-    # Per-account daily ceiling, and a global daily budget across all accounts.
-    # Both are placeholders until the boss sets the real numbers.
-    HOLDINGS_DAILY_CAP_CREDITS = float(_get_env_var("HOLDINGS_DAILY_CAP_CREDITS", "50.0"))
-    HOLDINGS_GLOBAL_DAILY_BUDGET_CREDITS = float(
-        _get_env_var("HOLDINGS_GLOBAL_DAILY_BUDGET_CREDITS", "10000.0")
-    )
-    # When the daily holdings accrual runs, UTC. It pays for YESTERDAY, so it
-    # only has to land after that day's final observation sweep -- 00:40 is
-    # after the 00:00 sweep and after staking_rewards at 00:20, keeping the
-    # midnight jobs from contending for the same worker.
-    HOLDINGS_REWARDS_CRON_HOUR_UTC = int(_get_env_var("HOLDINGS_REWARDS_CRON_HOUR_UTC", "0"))
-    HOLDINGS_REWARDS_CRON_MINUTE_UTC = int(_get_env_var("HOLDINGS_REWARDS_CRON_MINUTE_UTC", "40"))
-    # Minute-past-the-hour each observation sweep fires, so a sweep never
-    # starts exactly on a UTC day boundary where its taken_at could land on
-    # either side of the day it is meant to belong to.
-    HOLDINGS_SNAPSHOT_CRON_MINUTE_UTC = int(_get_env_var("HOLDINGS_SNAPSHOT_CRON_MINUTE_UTC", "5"))
-    # Ops alerting for the observation sweep (src/services/holdings/alerts.py).
-    # A sweep that considered wallets but recorded none alerts immediately; a
-    # watchdog alerts when no sweep has recorded a wallet for this many hours
-    # while eligible wallets exist. Each condition alerts at most once per
-    # HOLDINGS_ALERT_COOLDOWN_HOURS.
-    HOLDINGS_SWEEP_STALE_HOURS = float(_get_env_var("HOLDINGS_SWEEP_STALE_HOURS", "8"))
-    HOLDINGS_ALERT_COOLDOWN_HOURS = float(_get_env_var("HOLDINGS_ALERT_COOLDOWN_HOURS", "12"))
-    # Delegated staking (src/services/delegation/, docs/delegation/README.md):
-    # users stake ETH from their own wallet into a Gatewayz-run StakeWise V3
-    # vault, or delegate ADA to a Gatewayz Cardano pool. Non-custodial -- the
-    # stake never leaves the user's control -- and the staking rewards accrue
-    # to us through the vault fee / pool margin. We grant inference credits
-    # at an admin-set, changeable rate; never a fixed or guaranteed return.
+    # Discount credits (src/services/discount_credits/billing.py,
+    # docs/discount-credits/README.md): a per-account balance granted only
+    # from the Gatewayz vault, which pays part of each billed request.
     #
-    # Ships dark: off by default, and with the vault address and pool id unset
-    # every reader and job no-ops for that asset even if the flag is on.
-    DELEGATED_STAKING_ENABLED = _get_env_var("DELEGATED_STAKING_ENABLED", "false").lower() in {
+    # Billing draws on discount credits only when this is on. Off (default)
+    # -> deduct_credits is unchanged and makes no extra DB call.
+    VAULT_DISCOUNT_BILLING_ENABLED = _get_env_var(
+        "VAULT_DISCOUNT_BILLING_ENABLED", "false"
+    ).lower() in {"1", "true", "yes"}
+    # d: the part of a request's list price drawn from the discount credits
+    # balance (the user pays 1 - d from the paid balance), clamped 0..0.99 --
+    # never 1, so every request still writes a credit row and passes the
+    # daily usage limit.
+    VAULT_DISCOUNT_PERCENT = _decimal_env("VAULT_DISCOUNT_PERCENT", "0.99")
+    # How long a request's pre-check hold on the discount credits balance
+    # lives if the request is never billed (60..3600 s). Settled holds go at
+    # once.
+    VAULT_DISCOUNT_HOLD_TTL_SECONDS = _int_env("VAULT_DISCOUNT_HOLD_TTL_SECONDS", 900)
+    # Email the account once when billing falls back to the paid balance
+    # because its discount credits ran out or its daily cap was reached
+    # (src/services/discount_credits/notifications.py). At most one email per
+    # event per account per UTC day. Off (default) -> no email, no extra
+    # Redis or DB call.
+    VAULT_DISCOUNT_NOTIFY_EMAIL_ENABLED = _get_env_var(
+        "VAULT_DISCOUNT_NOTIFY_EMAIL_ENABLED", "false"
+    ).lower() in {"1", "true", "yes"}
+    # Who the switch applies to. Comma-separated account ids: billing draws
+    # on discount credits for those accounts only, and every other account is
+    # billed exactly as with the switch off. A single "*" means every
+    # account. Empty (default), or a value with no valid id in it, means
+    # NOBODY: a missing or mistyped setting can never open discount billing
+    # to all accounts. Entries that are not positive whole numbers written in
+    # ASCII digits 0-9 are ignored (never an import error).
+    _VAULT_DISCOUNT_PILOT_RAW = (_get_env_var("VAULT_DISCOUNT_PILOT_USER_IDS", "") or "").strip()
+    VAULT_DISCOUNT_ALL_ACCOUNTS = _VAULT_DISCOUNT_PILOT_RAW == "*"
+    VAULT_DISCOUNT_PILOT_USER_IDS = frozenset(
+        int(part)
+        for part in (p.strip() for p in _VAULT_DISCOUNT_PILOT_RAW.split(","))
+        if part.isascii() and part.isdigit() and int(part) > 0
+    )
+    # Card auto top-up (src/services/billing/card_auto_topup.py,
+    # docs/discount-credits/card-auto-topup.md): an account can save a card (Stripe
+    # Checkout in setup mode) and, when its paid balance (after any discount
+    # credits) cannot cover a request, the card is charged off-session for
+    # the account's top-up amount, at most the daily limit per UTC day.
+    # Off (default) -> no card can be saved, nothing is ever charged and the
+    # billing pre-checks make no extra DB or Stripe call.
+    CARD_AUTO_TOPUP_ENABLED = _get_env_var("CARD_AUTO_TOPUP_ENABLED", "false").lower() in {
         "1",
         "true",
         "yes",
     }
-    STAKEWISE_VAULT_ADDRESS = (_get_env_var("STAKEWISE_VAULT_ADDRESS", "") or "").strip() or None
-    STAKEWISE_VAULT_CHAIN_ID = _int_env("STAKEWISE_VAULT_CHAIN_ID", 1)
-    # bech32 pool id (pool1...).
-    CARDANO_POOL_ID = (_get_env_var("CARDANO_POOL_ID", "") or "").strip() or None
-    KOIOS_BASE_URL = _get_env_var("KOIOS_BASE_URL", "https://api.koios.rest/api/v1")
-    # Optional bearer token for Koios' paid tiers. A secret: never logged.
-    KOIOS_API_KEY = _get_env_var("KOIOS_API_KEY")
-    # Accept stake_test1... addresses when linking a Cardano wallet, and report
-    # cardano.network "preprod" on /delegation/status so the frontend switches
-    # to preprod (testnet demos; point KOIOS_BASE_URL at preprod Koios too).
-    # Never on in production: a testnet stake key proves nothing about mainnet
-    # ADA, so APP_ENV=production ignores the flag.
-    DELEGATION_ALLOW_CARDANO_TESTNET = not IS_PRODUCTION and _get_env_var(
-        "DELEGATION_ALLOW_CARDANO_TESTNET", "false"
+    # Who the switch applies to: comma-separated account ids, or "*" for every
+    # account. Empty (default) or no valid id means NOBODY, as for
+    # VAULT_DISCOUNT_PILOT_USER_IDS.
+    _CARD_AUTO_TOPUP_USERS_RAW = (_get_env_var("CARD_AUTO_TOPUP_USER_IDS", "") or "").strip()
+    CARD_AUTO_TOPUP_ALL_ACCOUNTS = _CARD_AUTO_TOPUP_USERS_RAW == "*"
+    CARD_AUTO_TOPUP_USER_IDS = frozenset(
+        int(part)
+        for part in (p.strip() for p in _CARD_AUTO_TOPUP_USERS_RAW.split(","))
+        if part.isascii() and part.isdigit() and int(part) > 0
+    )
+    # Amount charged per top-up when the account has not chosen one, and the
+    # range an account may choose from (US cents).
+    CARD_AUTO_TOPUP_DEFAULT_AMOUNT_CENTS = _int_env("CARD_AUTO_TOPUP_DEFAULT_AMOUNT_CENTS", 2000)
+    CARD_AUTO_TOPUP_MIN_AMOUNT_CENTS = _int_env("CARD_AUTO_TOPUP_MIN_AMOUNT_CENTS", 500)
+    CARD_AUTO_TOPUP_MAX_AMOUNT_CENTS = _int_env("CARD_AUTO_TOPUP_MAX_AMOUNT_CENTS", 50000)
+    # Most an account's card can be charged by auto top-up per UTC day (US
+    # cents). Also the default; an account may choose a lower limit only.
+    CARD_AUTO_TOPUP_DAILY_LIMIT_CENTS = _int_env("CARD_AUTO_TOPUP_DAILY_LIMIT_CENTS", 10000)
+    # How long a request waits for the charge before it is refused (the
+    # charge itself still completes; the webhook credits it).
+    CARD_AUTO_TOPUP_TIMEOUT_SECONDS = _int_env("CARD_AUTO_TOPUP_TIMEOUT_SECONDS", 20)
+    # After a charge that failed for a reason other than the card (Stripe
+    # unreachable, rate limited), wait this long before trying again.
+    CARD_AUTO_TOPUP_COOLDOWN_SECONDS = _int_env("CARD_AUTO_TOPUP_COOLDOWN_SECONDS", 600)
+    # Credit holds (src/services/billing/credit_holds.py,
+    # docs/CREDIT_PREFLIGHT_CHECK.md): the pre-check reserves each request's maximum
+    # paid cost, so concurrent requests cannot all count the same balance.
+    # Off (default) -> no hold is placed and no extra DB call is made.
+    CREDIT_HOLDS_ENABLED = _get_env_var("CREDIT_HOLDS_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    # How long an unbilled request's hold lives (60..3600 s). Billing or a
+    # release removes it at once.
+    CREDIT_HOLD_TTL_SECONDS = _int_env("CREDIT_HOLD_TTL_SECONDS", 900)
+    # Unpaid balance: when a request's final charge after delivery exceeds the
+    # balance, the balance is charged and the rest is recorded as debt; an
+    # account with unpaid debt is refused new paid requests until credits are
+    # added. Off (default) -> a short balance at billing is handled as before.
+    CREDIT_DEBT_ENABLED = _get_env_var("CREDIT_DEBT_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    # Count streamed requests against their API key's request counter and
+    # rate-limit token usage, as non-streamed requests already are. Off by
+    # default: switching it on can make keys reach limits they never reached.
+    STREAM_KEY_USAGE_ENABLED = _get_env_var("STREAM_KEY_USAGE_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    # Cardano wallet linking (src/routes/wallet_auth_cardano.py,
+    # src/services/wallet/). Accept stake_test1... addresses when linking
+    # (testnet demos). Never on in production: a testnet stake key proves
+    # nothing about mainnet ADA, so APP_ENV=production ignores the flag.
+    WALLET_LINK_ALLOW_CARDANO_TESTNET = not IS_PRODUCTION and _get_env_var(
+        "WALLET_LINK_ALLOW_CARDANO_TESTNET", "false"
     ).lower() in {"1", "true", "yes"}
-    # Counsel cleared delegated staking everywhere except the US and Canada
-    # (2026-10-14). ISO 3166-1 alpha-2, comma-separated. An account seen in or
-    # attesting from one of these cannot start delegating (link a stake
-    # address, attest) and is granted nothing new; exits, reads and spending
-    # an existing discount balance are never blocked.
-    DELEGATION_RESTRICTED_COUNTRIES = frozenset(
+    # Counsel cleared the program everywhere except the US and Canada
+    # (2026-10-14); the vault has the same restriction. ISO 3166-1 alpha-2,
+    # comma-separated. An account seen in or attesting from one of these
+    # cannot link a Cardano stake address or attest; reads, removing a link
+    # and spending discount credits already granted are never blocked.
+    WALLET_LINK_RESTRICTED_COUNTRIES = frozenset(
         c.strip().upper()
-        for c in (_get_env_var("DELEGATION_RESTRICTED_COUNTRIES", "US,CA") or "").split(",")
+        for c in (_get_env_var("WALLET_LINK_RESTRICTED_COUNTRIES", "US,CA") or "").split(",")
         if c.strip()
     )
     # Request header carrying the caller's country (e.g. cf-ipcountry). Unset
@@ -409,72 +377,16 @@ class Config:
     # sets no country header, and a header the edge does not overwrite is
     # whatever the client sent. Set it only behind an edge that always sets it.
     # Unset -> the self-attestation is the only check.
-    DELEGATION_COUNTRY_HEADER = (_get_env_var("DELEGATION_COUNTRY_HEADER", "") or "").lower()
-    # m in A = R / (1 - m): our gross margin on inference. A credit costs us
-    # (1 - m) dollars, which is what reconciliation charges against revenue.
-    DELEGATION_INFERENCE_MARGIN = _decimal_env("DELEGATION_INFERENCE_MARGIN", "0.20")
-    # R: expected staking revenue to us per USD staked per day, per asset.
-    # Only feeds the SUGGESTED rate shown to admins; the paid rate is always
-    # the one an admin set in delegation_allowance_rates. 0 = no suggestion.
-    DELEGATION_EXPECTED_DAILY_REVENUE_PER_USD_ETH = _decimal_env(
-        "DELEGATION_EXPECTED_DAILY_REVENUE_PER_USD_ETH", "0"
-    )
-    DELEGATION_EXPECTED_DAILY_REVENUE_PER_USD_ADA = _decimal_env(
-        "DELEGATION_EXPECTED_DAILY_REVENUE_PER_USD_ADA", "0"
-    )
-    # Per-account daily ceiling (all wallets and assets together) and a global
-    # daily budget across every account. Conservative placeholders.
-    DELEGATION_DAILY_CAP_CREDITS = _decimal_env("DELEGATION_DAILY_CAP_CREDITS", "5")
-    DELEGATION_GLOBAL_DAILY_BUDGET_CREDITS = _decimal_env(
-        "DELEGATION_GLOBAL_DAILY_BUDGET_CREDITS", "50"
-    )
-    # Measurement sweeps per UTC day, and how many a day needs before it can be
-    # paid (lowest-of-day only resists farming with several readings).
-    DELEGATION_MEASUREMENTS_PER_DAY = _int_env("DELEGATION_MEASUREMENTS_PER_DAY", 4)
-    DELEGATION_MIN_MEASUREMENTS_PER_DAY = _int_env("DELEGATION_MIN_MEASUREMENTS_PER_DAY", 2)
-    # Reconciliation fails closed when the cost of credits granted exceeds
-    # revenue x (1 + tolerance) + grace. Grace is an absolute USD allowance for
-    # the revenue lag at launch (Cardano rewards land ~2 epochs late); 0 means
-    # any unbacked grant pauses the asset.
-    DELEGATION_RECONCILIATION_TOLERANCE = _decimal_env(
-        "DELEGATION_RECONCILIATION_TOLERANCE", "0.05"
-    )
-    DELEGATION_RECONCILIATION_GRACE_USD = _decimal_env("DELEGATION_RECONCILIATION_GRACE_USD", "0")
-    DELEGATION_MEASUREMENT_CRON_MINUTE_UTC = _int_env("DELEGATION_MEASUREMENT_CRON_MINUTE_UTC", 10)
-    DELEGATION_ACCRUAL_CRON_HOUR_UTC = _int_env("DELEGATION_ACCRUAL_CRON_HOUR_UTC", 0)
-    DELEGATION_ACCRUAL_CRON_MINUTE_UTC = _int_env("DELEGATION_ACCRUAL_CRON_MINUTE_UTC", 50)
-    DELEGATION_RECONCILIATION_CRON_HOUR_UTC = _int_env("DELEGATION_RECONCILIATION_CRON_HOUR_UTC", 0)
-    DELEGATION_RECONCILIATION_CRON_MINUTE_UTC = _int_env(
-        "DELEGATION_RECONCILIATION_CRON_MINUTE_UTC", 30
-    )
-    # v3 (src/services/delegation/attribution.py, discount.py): how delegation
-    # pays out. "reward_share" (default) grants DELEGATION_REWARD_SHARE of the
-    # revenue each wallet's stake actually earned us as an inference DISCOUNT
-    # balance; "allowance" is the v2 admin-rate credit grant, kept for
-    # rollback. In reward_share mode the v2 accrual grants nothing.
-    DELEGATION_PAYOUT_MODEL = (
-        (_get_env_var("DELEGATION_PAYOUT_MODEL", "reward_share") or "reward_share").strip().lower()
-    )
-    # Share of attributed revenue returned as discount, clamped 0..1.
-    DELEGATION_REWARD_SHARE = _decimal_env("DELEGATION_REWARD_SHARE", "0.95")
-    # d: the part of a request's list price drawn from the discount balance
-    # (the user pays 1 - d in credits), clamped 0..0.99 -- never 1, so every
-    # request still writes a credit row and passes the daily usage limit.
-    DELEGATION_DISCOUNT_PERCENT = _decimal_env("DELEGATION_DISCOUNT_PERCENT", "0.99")
-    # Billing applies the discount only when this AND DELEGATED_STAKING_ENABLED
-    # are on. Off -> deduct_credits is unchanged and makes no extra DB call.
-    DELEGATION_DISCOUNT_ENABLED = _get_env_var("DELEGATION_DISCOUNT_ENABLED", "false").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    # How long a request's pre-check hold on the discount balance lives if
-    # the request is never billed (60..3600 s). Settled holds go at once.
-    DELEGATION_DISCOUNT_HOLD_TTL_SECONDS = _int_env("DELEGATION_DISCOUNT_HOLD_TTL_SECONDS", 900)
-    # The daily attribution job: after reconciliation (00:30) has recorded
-    # the revenue it divides.
-    DELEGATION_ATTRIBUTION_CRON_HOUR_UTC = _int_env("DELEGATION_ATTRIBUTION_CRON_HOUR_UTC", 0)
-    DELEGATION_ATTRIBUTION_CRON_MINUTE_UTC = _int_env("DELEGATION_ATTRIBUTION_CRON_MINUTE_UTC", 40)
+    WALLET_LINK_COUNTRY_HEADER = (_get_env_var("WALLET_LINK_COUNTRY_HEADER", "") or "").lower()
+    # Local MaxMind DB (.mmdb) country database used when no country header
+    # is configured: the country of the trusted client IP
+    # (auth_rate_limiting.get_client_ip). Empty (the default) turns the
+    # lookup off. See docs/wallet/ip-country.md.
+    WALLET_LINK_IP_COUNTRY_DB_PATH = _get_env_var("WALLET_LINK_IP_COUNTRY_DB_PATH", "") or ""
+    # Where the server downloads that file from (src/services/wallet/
+    # ip_country_fetch.py), e.g. the DB-IP Lite country file with "{month}"
+    # for YYYY-MM. Empty (the default): the file is provided some other way.
+    WALLET_LINK_IP_COUNTRY_DB_URL = _get_env_var("WALLET_LINK_IP_COUNTRY_DB_URL", "") or ""
     # GPU marketplace provider/node registry (Milestone 4 W-A1,
     # gatewayz-backend#2262). Community routing itself defaults off until
     # W-A2 ships; the registry (register/approve/add nodes) is always on.
@@ -556,7 +468,7 @@ class Config:
         _get_env_var("PROVIDER_PAYOUT_GAS_RESERVE_WEI", str(10**15))  # 0.001 ETH
     )
     # Emission mode: USD/day paid to providers by 7-day score (replaces the
-    # providers' 41% WAYZ share -- stakers' credits are unchanged).
+    # providers' WAYZ share of the emission split).
     PROVIDER_EMISSION_USD_PER_DAY = _get_env_var("PROVIDER_EMISSION_USD_PER_DAY", "100")
     COMMUNITY_SETTLEMENT_INTERVAL_HOURS = int(
         _get_env_var("COMMUNITY_SETTLEMENT_INTERVAL_HOURS", "24")
@@ -600,39 +512,31 @@ class Config:
         _get_env_var("COMMUNITY_EARNINGS_RECONCILE_LOOKBACK_HOURS", "48")
     )
 
-    # Chutes-style WAYZ emission rewards (gatewayz-backend tokenomics --
-    # boss asks: split WAYZ rewards between stakers and GPU providers the
-    # way Chutes/Bittensor does). See docs/tokenomics/EMISSION.md.
+    # Score-based GPU provider emission rewards. See
+    # docs/tokenomics/EMISSION.md. The emission is split between GPU
+    # providers and the treasury. A staker share existed in an earlier
+    # design and was removed on 2026-11-25.
     #
-    # REWARDS_MODE gates two mutually-exclusive payout paths:
+    # REWARDS_MODE gates two mutually-exclusive provider payout paths:
     #   'per_unit' (default) -- today's behaviour: providers earn per
-    #     verified work item (src/services/gpu/earnings.py), stakers earn
-    #     off the tiered rate table (src/services/staking_rewards.py).
-    #     Ships dark; nothing below takes effect until this flips.
+    #     verified work item (src/services/gpu/earnings.py). Ships dark;
+    #     nothing below takes effect until this flips.
     #   'emission' -- providers earn a daily share of
     #     PROVIDER_EMISSION_USD_PER_DAY (paid in ETH) by 7-day rolling
-    #     score (src/services/emission/), stakers earn
-    #     pro-rata to stake off the SAME emission pool instead of the rate
-    #     table. record_earning_for_verified_work() checks this flag and
-    #     stops creating per_unit earnings once it's 'emission' -- the two
-    #     paths are never both live for the same day.
+    #     score (src/services/emission/).
+    #     record_earning_for_verified_work() checks this flag and stops
+    #     creating per_unit earnings once it's 'emission' -- the two paths
+    #     are never both live for the same day.
     REWARDS_MODE = _get_env_var("REWARDS_MODE", "per_unit")
-    # Decimal WAYZ/day the emission_epoch job splits 41/41/18. Deliberately
-    # NOT wei-scaled here -- src/services/emission/scoring.py converts to
-    # wei once, at the top of the split, so every downstream number is an
-    # integer.
+    # Decimal WAYZ/day the emission_epoch job splits between providers and
+    # the treasury. Deliberately NOT wei-scaled here --
+    # src/services/emission/scoring.py converts to wei once, at the top of
+    # the split, so every downstream number is an integer.
     WAYZ_DAILY_EMISSION = _get_env_var("WAYZ_DAILY_EMISSION", "100000")
+    # Must sum to 10000 (validated at startup by check_emission_config).
+    # The treasury default (5900) absorbed the removed staker share (4100).
     EMISSION_SPLIT_PROVIDERS_BPS = int(_get_env_var("EMISSION_SPLIT_PROVIDERS_BPS", "4100"))
-    EMISSION_SPLIT_STAKERS_BPS = int(_get_env_var("EMISSION_SPLIT_STAKERS_BPS", "4100"))
-    EMISSION_SPLIT_TREASURY_BPS = int(_get_env_var("EMISSION_SPLIT_TREASURY_BPS", "1800"))
-    # 'credits' (default, boss's standing rule for stakers) pays the staker
-    # share through the same staking_reward_accruals + add_credits_to_user
-    # path as the per_unit rate table, converted at WAYZ_CREDIT_RATE.
-    # 'wayz' has no payout rail yet (see src/services/emission/epoch.py's
-    # _pay_stakers_wayz docstring) -- accruals are recorded 'pending' with
-    # skip_reason='wayz_payout_not_implemented' until one exists.
-    STAKER_REWARD_ASSET = _get_env_var("STAKER_REWARD_ASSET", "credits")
-    WAYZ_CREDIT_RATE = _get_env_var("WAYZ_CREDIT_RATE", "0.001")
+    EMISSION_SPLIT_TREASURY_BPS = int(_get_env_var("EMISSION_SPLIT_TREASURY_BPS", "5900"))
     # Provider 7-day rolling score weights (must sum to 10000 -- validated
     # at startup by check_emission_config, which never raises: a bad sum
     # is logged and the job is marked disabled rather than crashing boot).
@@ -653,7 +557,7 @@ class Config:
         "PROVIDER_SCORE_EXPONENT_ABOVE_MEDIAN", "1.3"
     )
     # Daily cron time (UTC) the emission_epoch job runs at -- after
-    # staking_rewards (00:20) and gpu_spot_check, per
+    # gpu_spot_check, per
     # src/services/scheduled_sync.py::start_emission_epoch_scheduler.
     EMISSION_EPOCH_CRON_HOUR_UTC = int(_get_env_var("EMISSION_EPOCH_CRON_HOUR_UTC", "0"))
     EMISSION_EPOCH_CRON_MINUTE_UTC = int(_get_env_var("EMISSION_EPOCH_CRON_MINUTE_UTC", "40"))
@@ -957,6 +861,9 @@ class Config:
 
     # Meta Llama API Configuration (Llama model family, OpenAI-compatible)
     META_API_KEY = os.environ.get("META_API_KEY")
+
+    # OpenCode Zen Configuration (OpenCode's pay-as-you-go model gateway, OpenAI-compatible)
+    OPENCODE_API_KEY = os.environ.get("OPENCODE_API_KEY")
 
     # Soundsgood Configuration (GLM-4.5-Air distilled model)
     SOUNDSGOOD_API_KEY = os.environ.get("SOUNDSGOOD_API_KEY")
@@ -1364,7 +1271,7 @@ class Config:
                 f"Missing required environment variables: {', '.join(missing_vars)}\n"
                 "Please create a .env file with the following variables:\n"
                 "SUPABASE_URL=your_supabase_project_url\n"
-                "SUPABASE_KEY=your_supabase_anon_key\n"
+                "SUPABASE_KEY=your_supabase_secret_key (service/secret key, sb_secret_...)\n"
                 "OPENROUTER_API_KEY=your_openrouter_api_key\n"
                 "OPENROUTER_SITE_URL=your_site_url (optional)\n"
                 "OPENROUTER_SITE_NAME=your_site_name (optional)"

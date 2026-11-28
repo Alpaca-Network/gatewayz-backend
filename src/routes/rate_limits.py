@@ -6,7 +6,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from src.db.api_keys import get_api_key_by_id
+from src.db.api_key_lookup import find_key_row, key_label, mask_api_key
+from src.db.api_keys import get_api_key_by_id, get_api_key_secret_by_id
 from src.db.rate_limits import (
     bulk_update_rate_limit_configs,
     get_rate_limit_alerts,
@@ -18,6 +19,7 @@ from src.db.rate_limits import (
     update_rate_limit_config,
 )
 from src.security.deps import get_api_key, require_admin
+from src.services.key_scopes import has_admin_credential
 from src.services.user_lookup_cache import get_user
 
 # Initialize logging
@@ -42,17 +44,31 @@ def _clamp_rate_limit_config(config: dict, user: dict) -> dict:
     """Clamp self-service limits to the default (tier maximum) config.
 
     Users may lower their key limits but not raise them past the platform
-    maximums; admins are exempt.
+    maximums; admins are exempt. There is no per-plan limit table in code:
+    RateLimitConfig's defaults are the tier maximum every self-service key
+    already gets, so they are the ceiling here.
+
+    For non-admins, only the known limit fields are kept (anything else, e.g.
+    window_size_seconds, could change how the limits are enforced) and each
+    must be a non-negative int; a float, bool or string is rejected instead of
+    silently skipping the clamp.
     """
-    if user.get("is_admin") or user.get("role") in _ADMIN_ROLES:
+    if (user.get("is_admin") or user.get("role") in _ADMIN_ROLES) and has_admin_credential(user):
         return config
     from src.services.rate_limiting import RateLimitConfig
 
     maxima = RateLimitConfig()
-    clamped = dict(config)
+    clamped: dict = {}
     for field in _RATE_LIMIT_FIELDS:
-        if isinstance(clamped.get(field), int):
-            clamped[field] = min(clamped[field], getattr(maxima, field))
+        if field not in config:
+            continue
+        value = config[field]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid value for {field}: must be non-negative integer",
+            )
+        clamped[field] = min(value, getattr(maxima, field))
     return clamped
 
 
@@ -80,6 +96,8 @@ def _fetch_user_rate_limits_sync(api_key: str) -> dict | None:
         enhanced_configs.append(
             {
                 **config,
+                # The full key is only shown once, at creation.
+                "api_key": mask_api_key(config.get("api_key")),
                 "usage_stats": usage_stats,
                 "current_status": {
                     "requests_remaining_minute": max(
@@ -181,9 +199,10 @@ async def update_user_rate_limits_advanced(
         rate_limit_config = _clamp_rate_limit_config(rate_limit_config, user)
 
         # Update rate limit configuration
-        success = await asyncio.to_thread(
-            update_rate_limit_config, key_to_update["api_key"], rate_limit_config
-        )
+        key_secret = await asyncio.to_thread(get_api_key_secret_by_id, key_id, user["id"])
+        if not key_secret:
+            raise HTTPException(status_code=500, detail="Failed to update rate limit configuration")
+        success = await asyncio.to_thread(update_rate_limit_config, key_secret, rate_limit_config)
 
         if not success:
             raise HTTPException(status_code=500, detail="Failed to update rate limit configuration")
@@ -277,9 +296,12 @@ async def get_api_key_rate_limit_usage(
             )
 
         # Get usage statistics and config in parallel threads
+        key_secret = await asyncio.to_thread(get_api_key_secret_by_id, key_id, user["id"])
+        if not key_secret:
+            raise HTTPException(status_code=500, detail="Failed to load API key")
         usage_stats, rate_limit_config = await asyncio.gather(
-            asyncio.to_thread(get_rate_limit_usage_stats, key_to_check["api_key"], time_window),
-            asyncio.to_thread(get_rate_limit_config, key_to_check["api_key"]),
+            asyncio.to_thread(get_rate_limit_usage_stats, key_secret, time_window),
+            asyncio.to_thread(get_rate_limit_config, key_secret),
         )
 
         return {
@@ -414,11 +436,25 @@ async def get_admin_rate_limit_config(
                 "timestamp": datetime.now(UTC).isoformat(),
             }
         else:
-            # Return default configuration
+            # Return default configuration, plus the admin panel's stored
+            # system config (PUT /admin/rate-limits/config) when one exists.
+            from src.routes.admin_user_actions import (
+                RATE_LIMIT_CONFIG_NOTE,
+                load_rate_limit_system_config,
+            )
+
+            try:
+                system_config, is_stored = await asyncio.to_thread(load_rate_limit_system_config)
+            except Exception as e:
+                logger.warning(f"Could not read the stored system rate-limit config: {e}")
+                system_config, is_stored = None, False
             return {
                 "status": "success",
                 "config": DEFAULT_RATE_LIMIT_CONFIG,
                 "description": "Default system rate limit configuration",
+                "system_config": system_config,
+                "system_config_stored": is_stored,
+                "system_config_note": RATE_LIMIT_CONFIG_NOTE,
                 "timestamp": datetime.now(UTC).isoformat(),
             }
 
@@ -588,16 +624,11 @@ async def delete_rate_limits(
         user_id = None
 
         try:
-            # Get API key ID and user_id
-            key_record = (
-                client.table("api_keys_new")
-                .select("id, user_id")
-                .eq("api_key", target_api_key)
-                .execute()
-            )
-            if key_record.data and len(key_record.data) > 0:
-                api_key_id = key_record.data[0]["id"]
-                user_id = key_record.data[0]["user_id"]
+            # Get API key ID and user_id (by key_hash)
+            key_record = find_key_row(client, target_api_key, "id, user_id")
+            if key_record:
+                api_key_id = key_record["id"]
+                user_id = key_record["user_id"]
                 result = (
                     client.table("rate_limit_configs")
                     .delete()
@@ -613,18 +644,20 @@ async def delete_rate_limits(
         # Try to reset rate_limit_config in api_keys_new table
         reset_in_api_keys = False
         try:
-            result = (
-                client.table("api_keys_new")
-                .update(
-                    {
-                        "rate_limit_config": None,
-                        "updated_at": datetime.now(UTC).isoformat(),
-                    }
+            result = None
+            if api_key_id is not None:
+                result = (
+                    client.table("api_keys_new")
+                    .update(
+                        {
+                            "rate_limit_config": None,
+                            "updated_at": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                    .eq("id", api_key_id)
+                    .execute()
                 )
-                .eq("api_key", target_api_key)
-                .execute()
-            )
-            reset_in_api_keys = len(result.data) > 0 if result.data else False
+            reset_in_api_keys = bool(result and result.data)
         except Exception as e:
             logger.debug(f"Could not reset rate_limit_config in api_keys_new: {e}")
 
@@ -710,7 +743,7 @@ async def get_users_rate_limits(
         rate_limit_config_available = True
         try:
             query = client.table("api_keys_new").select(
-                "id, api_key, key_name, user_id, rate_limit_config, environment_tag, created_at"
+                "id, last4, key_name, user_id, rate_limit_config, environment_tag, created_at"
             )
 
             if q_user_id is not None:
@@ -729,7 +762,7 @@ async def get_users_rate_limits(
                 logger.debug(f"rate_limit_config column not available: {e}")
                 rate_limit_config_available = False
                 query = client.table("api_keys_new").select(
-                    "id, api_key, key_name, user_id, environment_tag, created_at"
+                    "id, last4, key_name, user_id, environment_tag, created_at"
                 )
 
                 if q_user_id is not None:
@@ -775,7 +808,7 @@ async def get_users_rate_limits(
             users_rate_limits.append(
                 {
                     "key_id": key["id"],
-                    "api_key": key["api_key"][:15] + "...",
+                    "api_key": key_label(key),
                     "key_name": key.get("key_name"),
                     "user_id": key["user_id"],
                     "environment_tag": key.get("environment_tag"),

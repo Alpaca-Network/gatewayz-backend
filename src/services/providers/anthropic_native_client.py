@@ -40,6 +40,8 @@ import httpx
 
 from src.config import Config
 from src.services.connection_pool import get_http_client
+from src.services.providers import anthropic_passthrough
+from src.services.usage_normalization import EARLY_INPUT_USAGE_FIELD
 from src.utils.security_validators import sanitize_for_logging
 
 logger = logging.getLogger(__name__)
@@ -225,13 +227,21 @@ def build_anthropic_payload(
             # Anthropic models tool results as a user turn containing
             # tool_result blocks. Merge into the previous user turn when
             # possible so consecutive results stay in one message.
+            result_content = (
+                content if isinstance(content, str) else _content_to_anthropic_blocks(content)
+            )
             block = {
                 "type": "tool_result",
                 "tool_use_id": msg.get("tool_call_id", ""),
-                "content": (
-                    content if isinstance(content, str) else _content_to_anthropic_blocks(content)
-                ),
+                "content": result_content,
             }
+            # A cache breakpoint set on a tool result arrives on its content
+            # part. Anthropic expects it on the tool_result block itself.
+            if isinstance(result_content, list):
+                for part in result_content:
+                    marker = part.pop("cache_control", None) if isinstance(part, dict) else None
+                    if marker:
+                        block["cache_control"] = marker
             if anthropic_messages and anthropic_messages[-1]["role"] == "user":
                 prev = anthropic_messages[-1]
                 if isinstance(prev["content"], list):
@@ -301,6 +311,23 @@ def build_anthropic_payload(
 # --------------------------------------------------------------------------
 
 
+def _cache_creation_breakdown(usage: dict[str, Any]) -> dict[str, int] | None:
+    """Anthropic's per-TTL cache write counts (``cache_creation``:
+    ``ephemeral_5m_input_tokens`` / ``ephemeral_1h_input_tokens``), or None
+    when the usage block does not carry them. One-hour cache writes are
+    priced higher than five-minute ones, so billing needs the split."""
+    breakdown = usage.get("cache_creation")
+    if not isinstance(breakdown, dict):
+        return None
+    out = {}
+    for key in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"):
+        try:
+            out[key] = max(0, int(breakdown.get(key) or 0))
+        except (TypeError, ValueError):
+            out[key] = 0
+    return out
+
+
 def anthropic_response_to_openai(data: dict[str, Any], model: str) -> dict[str, Any]:
     """Convert a native Anthropic Messages response to OpenAI chat-completion shape.
 
@@ -352,6 +379,9 @@ def anthropic_response_to_openai(data: dict[str, Any], model: str) -> dict[str, 
         openai_usage["cache_read_input_tokens"] = cache_read
         # OpenAI's own spelling, so generic clients can read it too.
         openai_usage["prompt_tokens_details"] = {"cached_tokens": cache_read}
+        breakdown = _cache_creation_breakdown(usage)
+        if cache_creation and breakdown is not None:
+            openai_usage["cache_creation"] = breakdown
 
     return {
         "id": data.get("id", f"chatcmpl-{uuid.uuid4().hex[:24]}"),
@@ -410,15 +440,29 @@ def make_anthropic_native_request(messages, model, **kwargs):
         request_uses_caching(messages, **kwargs),
     )
 
+    headers = _headers()
+    # A native request from /v1/messages: send the caller's own body, not the
+    # one rebuilt from the OpenAI shape (see anthropic_passthrough).
+    passthrough = anthropic_passthrough.current()
+    if passthrough is not None:
+        payload = passthrough.upstream_body(
+            model, stream=False, max_tokens=kwargs.get("max_tokens")
+        )
+        headers = passthrough.upstream_headers(headers)
+
     client = get_http_client()
     response = client.post(
         f"{ANTHROPIC_API_BASE}/v1/messages",
-        headers=_headers(),
+        headers=headers,
         json=payload,
         timeout=120.0,
     )
     response.raise_for_status()
-    return anthropic_response_to_openai(response.json(), model)
+    data = response.json()
+    if passthrough is not None:
+        passthrough.response_json = data
+        passthrough.used = True
+    return anthropic_response_to_openai(data, model)
 
 
 def make_anthropic_native_request_stream(messages, model, **kwargs) -> Iterator[dict[str, Any]]:
@@ -438,6 +482,15 @@ def make_anthropic_native_request_stream(messages, model, **kwargs) -> Iterator[
 
     # Validate credentials eagerly -- _headers() raises when the key is absent.
     headers = _headers()
+
+    # A native request from /v1/messages: send the caller's own body and relay
+    # Anthropic's events to the route as they arrive (see anthropic_passthrough).
+    # The OpenAI-shaped chunks below are still produced; the pipeline bills
+    # from them.
+    passthrough = anthropic_passthrough.current()
+    if passthrough is not None:
+        payload = passthrough.upstream_body(model, stream=True, max_tokens=kwargs.get("max_tokens"))
+        headers = passthrough.upstream_headers(headers)
 
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
@@ -473,17 +526,31 @@ def make_anthropic_native_request_stream(messages, model, **kwargs) -> Iterator[
         client.close()
         raise
 
+    if passthrough is not None:
+        # Only now: a failed call may be retried on another transport or
+        # provider, and the route must then translate that output instead.
+        passthrough.used = True
+
     def _generate() -> Iterator[dict[str, Any]]:
         nonlocal tool_index, usage_totals
         try:
             yield _chunk({"role": "assistant", "content": ""})
 
+            event_name: str | None = None
             for line in response.iter_lines():
+                if line.startswith("event:"):
+                    event_name = line[len("event:") :].strip() or None
+                    continue
                 if not line or not line.startswith("data: "):
                     continue
                 raw = line[len("data: ") :].strip()
                 if not raw:
                     continue
+                if passthrough is not None:
+                    # Relayed as received, including event types this client
+                    # does not interpret (thinking, signatures, pings).
+                    passthrough.push_event(event_name, raw)
+                event_name = None
                 try:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
@@ -501,6 +568,22 @@ def make_anthropic_native_request_stream(messages, model, **kwargs) -> Iterator[
                         "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0)
                         or 0,
                         "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0) or 0,
+                    }
+                    breakdown = _cache_creation_breakdown(usage)
+                    if usage_totals["cache_creation_input_tokens"] and breakdown is not None:
+                        usage_totals["cache_creation"] = breakdown
+                    # The input is billed by the provider from here on. Hand
+                    # it to billing now, on a chunk with no choices (nothing
+                    # reaches the caller), in case the stream ends before the
+                    # final usage below.
+                    early = {**usage_totals, "completion_tokens": usage.get("output_tokens") or 0}
+                    yield {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        EARLY_INPUT_USAGE_FIELD: early,
                     }
 
                 elif event_type == "content_block_start":
@@ -528,6 +611,12 @@ def make_anthropic_native_request_stream(messages, model, **kwargs) -> Iterator[
                     delta_type = delta.get("type")
                     if delta_type == "text_delta":
                         yield _chunk({"content": delta.get("text", "")})
+                    elif delta_type == "thinking_delta" and passthrough is not None:
+                        # The caller already has the thinking (relayed raw);
+                        # this copy is for billing only. If the stream is cut
+                        # before message_delta brings the real output count,
+                        # the estimate must include the thinking or it is free.
+                        yield _chunk({"reasoning_content": delta.get("thinking", "")})
                     elif delta_type == "input_json_delta" and tool_index >= 0:
                         yield _chunk(
                             {

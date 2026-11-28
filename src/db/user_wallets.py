@@ -11,7 +11,6 @@ section 4.5.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any
 
 from src.config.supabase_config import get_supabase_client
@@ -21,10 +20,16 @@ logger = logging.getLogger(__name__)
 _TABLE = "user_wallets"
 
 # user_wallets.chain_namespace values (CAIP-2 namespaces). Every wallet linked
-# before delegated staking is an EVM wallet; Cardano stake addresses linked
+# before Cardano linking is an EVM wallet; Cardano stake addresses linked
 # with a CIP-30 signData proof carry "cip34" (src/routes/wallet_auth_cardano.py).
 EVM_NAMESPACE = "eip155"
 CARDANO_NAMESPACE = "cip34"
+
+
+def _short(address: str) -> str:
+    """An address shortened for logs, so logs do not map on-chain balances
+    to account ids."""
+    return f"{address[:8]}...{address[-4:]}" if len(address) > 16 else "<address>"
 
 
 def wallet_namespace(row: dict[str, Any]) -> str:
@@ -34,13 +39,9 @@ def wallet_namespace(row: dict[str, Any]) -> str:
 
 
 def is_evm_wallet(row: dict[str, Any]) -> bool:
-    """True for an EVM (0x...) wallet. Jobs that read EVM balances must skip
-    every other namespace: a Cardano stake address is not an EVM address."""
+    """True for an EVM (0x...) wallet: the kind that can sign in. A Cardano
+    stake address is linked only to receive discount credits."""
     return wallet_namespace(row) == EVM_NAMESPACE
-
-
-def is_cardano_wallet(row: dict[str, Any]) -> bool:
-    return wallet_namespace(row) == CARDANO_NAMESPACE
 
 
 def get_wallets_for_user(user_id: int) -> list[dict[str, Any]]:
@@ -71,7 +72,7 @@ def get_wallet(address: str) -> dict[str, Any] | None:
             return None
         return result.data[0]
     except Exception as e:
-        logger.warning(f"user_wallets lookup failed for {address}: {e}")
+        logger.warning(f"user_wallets lookup failed for {_short(address)}: {e}")
         return None
 
 
@@ -85,6 +86,20 @@ def count_wallets(user_id: int) -> int:
         return len(result.data or [])
     except Exception as e:
         logger.warning(f"user_wallets count failed for user {user_id}: {e}")
+        return 0
+
+
+def count_evm_wallets(user_id: int) -> int:
+    """Number of EVM wallets linked to a user: the wallets that can sign in.
+    A Cardano stake address is linked only to receive discount credits and
+    never signs in. 0 on any lookup error, for the same reason as
+    count_wallets: the unlink guard must fail closed."""
+    try:
+        client = get_supabase_client()
+        result = client.table(_TABLE).select("*").eq("user_id", user_id).execute()
+        return sum(1 for row in (result.data or []) if is_evm_wallet(row))
+    except Exception as e:
+        logger.warning(f"user_wallets EVM count failed for user {user_id}: {e}")
         return 0
 
 
@@ -123,7 +138,7 @@ def link_wallet(
             return None
         return result.data[0]
     except Exception as e:
-        logger.warning(f"user_wallets link failed for user {user_id} / {address}: {e}")
+        logger.warning(f"user_wallets link failed for user {user_id} / {_short(address)}: {e}")
         return None
 
 
@@ -139,36 +154,13 @@ def count_all_wallets() -> int:
         return 0
 
 
-def count_wallets_linked_before(cutoff: datetime) -> int | None:
-    """How many EVM wallets were linked at or before ``cutoff`` -- the
-    wallets old enough for the holdings sweep to consider (it reads EVM
-    balances only, so a Cardano link is never eligible). A count, not a
-    list, for the sweep watchdog in src/services/holdings/alerts.py. None
-    (not 0) on a lookup error, so a failed read is never mistaken for "no
-    eligible wallets"."""
-    try:
-        client = get_supabase_client()
-        result = (
-            client.table(_TABLE)
-            .select("id", count="exact")
-            .eq("chain_namespace", EVM_NAMESPACE)
-            .lte("created_at", cutoff.isoformat())
-            .limit(1)
-            .execute()
-        )
-        return result.count or 0
-    except Exception as e:
-        logger.warning(f"user_wallets eligible count failed: {e}")
-        return None
-
-
 _ALL_WALLETS_ROW_CAP = 10000
 
 
 def list_all_wallets() -> list[dict[str, Any]]:
     """Every linked wallet, oldest-linked first, for jobs that sweep the
-    whole set (the holdings-rewards observation sweep in
-    src/services/holdings/snapshots.py). Ordered by created_at so the sweep
+    whole set (no caller today; kept for the vault mirror job). Ordered by
+    created_at so a sweep
     visits wallets in a stable order across runs, and row-capped like every
     other bulk read here. Empty list on any lookup error -- a sweep that
     sees no wallets records nothing, which is the safe outcome."""
@@ -228,5 +220,5 @@ def unlink_wallet(user_id: int, address: str) -> bool:
         )
         return bool(result.data)
     except Exception as e:
-        logger.warning(f"user_wallets unlink failed for user {user_id} / {address}: {e}")
+        logger.warning(f"user_wallets unlink failed for user {user_id} / {_short(address)}: {e}")
         return False

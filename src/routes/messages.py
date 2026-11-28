@@ -9,21 +9,26 @@ Gatewayz is to install a third-party translation proxy (Claude Code Router),
 which adds an install step to the funnel and puts a dependency we do not
 control on the critical path.
 
-Implementation
---------------
-The request is translated to the gateway's internal OpenAI shape and handed to
-the existing ``chat_completions`` pipeline, so billing, rate limiting, provider
-failover, credit checks and analytics all behave identically to the OpenAI
-route -- there is exactly one inference path in this service, and this endpoint
-does not fork it. The response is translated back to Anthropic shape.
+How a request flows
+-------------------
+1. The Anthropic request is translated to the gateway's internal OpenAI shape
+   (``anthropic_transformer``) and handed to the one ``chat_completions``
+   pipeline, so auth, credit checks, rate limits, failover and billing behave
+   exactly as on the OpenAI route.
+2. Claude models are additionally *passed through*: the native Anthropic client
+   sends the caller's original body and the caller gets Anthropic's own events
+   back (``anthropic_passthrough``), so thinking, cache breakpoints and beta
+   features survive. Other models get the pipeline's output translated back.
+3. Errors leave in Anthropic's envelope (``anthropic_messages.errors``);
+   streams are produced by ``anthropic_messages.stream``.
 
-``cache_control`` markers survive the round trip (see ``anthropic_transformer``
-and ``anthropic_native_client``), which is what makes Claude Code's large
-static prefix cheap to replay.
+Helpers live in ``src/services/anthropic_messages/``; this module only wires
+them to the HTTP endpoints.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -38,12 +43,25 @@ from src.schemas.proxy import ProxyRequest
 from src.security.deps import get_optional_api_key_strict
 from src.security.identity import get_request_identity
 from src.security.security import ApiKeyLookupUnavailable, validate_api_key_security
+from src.services.anthropic_messages.errors import anthropic_error, to_anthropic_error
+from src.services.anthropic_messages.stream import relay_passthrough_stream, translate_stream
+from src.services.anthropic_messages.tokens import (
+    AnthropicCountTokensRequest,
+    estimate_input_tokens,
+)
 from src.services.auth_rate_limiting import get_client_ip
+from src.services.billing.credit_precheck import INPUT_TOKENS_FLOOR_STATE
+from src.services.claude_code_models import strip_claude_code_prefix
 from src.services.job_usage import JOB_BUSY, job_lease_of
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
+from src.services.providers import anthropic_passthrough
 from src.services.providers.anthropic_transformer import (
     transform_anthropic_to_openai,
     transform_openai_to_anthropic,
+)
+from src.utils.token_estimator import (
+    estimate_request_input_tokens,
+    request_uses_one_hour_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,9 +73,6 @@ def _trusted_ip(request: Request | None) -> str | None:
     ip = get_client_ip(request)
     return None if not ip or ip == "unknown" else ip
 
-
-# Job keys: the usage line's content hash, emitted by chat_dispatch before [DONE].
-_CONTENT_HASH_COMMENT = f": {CONTENT_HASH_HEADER.lower()}: "
 
 router = APIRouter(tags=["messages"])
 
@@ -87,6 +102,26 @@ class AnthropicMessagesRequest(BaseModel):
         extra = "allow"
 
 
+# Claude Code in auto mode adds a top-level ``safeguards`` field (and an
+# ``anthropic-beta: dangerous-tool-use-*`` value) asking the upstream to run
+# auto mode's safety check, and reads ``safeguard_results`` from the reply.
+# Pass-through forwards all three untouched. Every other path would drop the
+# field silently, so the client would pay for the check as extra billed model
+# calls without being told why. Claude Code's gateway contract for that case:
+# answer 400 invalid_request_error naming ``safeguards``; the client then
+# retries without it and runs the check itself.
+SAFEGUARDS_FIELD = "safeguards"
+
+
+def _safeguards_unsupported() -> HTTPException:
+    return anthropic_error(
+        400,
+        "invalid_request_error",
+        f"`{SAFEGUARDS_FIELD}` is not supported for this model on this gateway; "
+        "retry without it.",
+    )
+
+
 def _resolve_api_key(request: Request, api_key: str | None) -> str | None:
     """Accept Anthropic-style ``x-api-key`` as well as ``Authorization: Bearer``.
 
@@ -100,342 +135,6 @@ def _resolve_api_key(request: Request, api_key: str | None) -> str | None:
         return None
     header_key = request.headers.get("x-api-key")
     return header_key.strip() if header_key else None
-
-
-def _anthropic_error(status_code: int, error_type: str, message: str) -> HTTPException:
-    """Errors in Anthropic's envelope, so Anthropic SDKs parse them correctly."""
-    return HTTPException(
-        status_code=status_code,
-        detail={"type": "error", "error": {"type": error_type, "message": message}},
-    )
-
-
-def _detail_message(exc: HTTPException) -> str:
-    """The human-readable string out of an HTTPException detail.
-
-    Our gates raise `detail={"error": {"message": ..., "code": ...}}`. Passing
-    that dict through `json.dumps` put a JSON blob inside the Anthropic
-    envelope's own `message` field — unreadable in an SDK traceback.
-    """
-    detail = exc.detail
-    if isinstance(detail, dict):
-        inner = detail.get("error")
-        if isinstance(inner, dict) and inner.get("message"):
-            return str(inner["message"])
-        if detail.get("message"):
-            return str(detail["message"])
-        return json.dumps(detail)
-    return str(detail) if detail else "request failed"
-
-
-def _detail_code(exc: HTTPException) -> str | None:
-    """The gateway error code (`model_not_found`, ...) when the detail carries one."""
-    detail = exc.detail
-    if isinstance(detail, dict):
-        inner = detail.get("error")
-        if isinstance(inner, dict):
-            return inner.get("code")
-    return None
-
-
-def _anthropic_error_type(status_code: int, code: str | None) -> str:
-    """Map our status + error code onto an Anthropic error type."""
-    base = {
-        400: "invalid_request_error",
-        401: "authentication_error",
-        403: "permission_error",
-        404: "not_found_error",
-        429: "rate_limit_error",
-        # Provider budget exhaustion is 402 and terminal: an SDK must not
-        # retry it, and an operator must be told to top up rather than wait.
-        402: "invalid_request_error",
-        # 503 stays overloaded_error for GENUINE upstream capacity, which is
-        # the one case where retrying is the right advice.
-        503: "overloaded_error",
-    }.get(status_code, "api_error")
-    # A 503 for missing pricing config is deterministic, not transient —
-    # don't invite SDK retries on it.
-    if base == "overloaded_error" and code == "pricing_not_configured":
-        return "api_error"
-    return base
-
-
-def _sse(event: str, data: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
-
-
-# Gateway/stream error types -> Anthropic SSE error types
-# (https://docs.anthropic.com/en/api/errors). Anything unmapped is an api_error.
-_STREAM_ERROR_TYPE_MAP = {
-    "rate_limit_error": "rate_limit_error",
-    "plan_limit_exceeded": "rate_limit_error",
-    "auth_error": "authentication_error",
-    "not_found_error": "not_found_error",
-    # NOT overloaded_error. `capacity_error` is emitted from exactly one place --
-    # chat_streaming's is_provider_budget_error() branch -- so it always means a
-    # spending limit on OUR provider account, never genuine upstream capacity.
-    # overloaded_error is the one Anthropic type whose documented advice is to
-    # back off and retry, which is the advice this condition can never satisfy.
-    #
-    # This is #2355's defect coming through the streaming door: that PR moved the
-    # non-stream path from 503 to a terminal 402, and the mid-stream event for the
-    # identical cause kept telling the SDK to retry.
-    "capacity_error": "invalid_request_error",
-}
-
-# Error-shaped chunks that are advisories emitted AFTER content was fully
-# delivered (chat_streaming continues to [DONE] after them). Terminating on
-# these would discard a delivered-and-billed response.
-_NON_FATAL_STREAM_ERROR_TYPES = frozenset({"stream_normalization_warning"})
-
-
-async def _aclose_stream(openai_stream) -> None:
-    """Close the inner generator so its finally blocks (provider connection
-    release, cleanup) run now, not at GC time."""
-    if hasattr(openai_stream, "aclose"):
-        try:
-            await openai_stream.aclose()
-        except Exception:
-            pass
-
-
-async def _stream_anthropic_events(
-    openai_stream,
-    model: str,
-    message_id: str,
-):
-    """Re-emit an OpenAI SSE stream as Anthropic events, closing the inner
-    stream on every exit path.
-
-    The inner stream is the chat pipeline's generator, which bills after it
-    finishes -- and, on a client abort, in its own cleanup. A client
-    disconnect (CancelledError/GeneratorExit at our ``yield``) never reaches
-    the inner generator on its own, so without this close it would sit
-    suspended and the tokens already generated upstream would go uncharged
-    until garbage collection (or forever).
-    """
-    events = _stream_anthropic_events_impl(openai_stream, model, message_id)
-    try:
-        async for event in events:
-            yield event
-    finally:
-        # Close the inner stream first: that is what triggers its billing.
-        try:
-            await _aclose_stream(openai_stream)
-        except BaseException:  # noqa: BLE001 - never mask the cancellation
-            pass
-        try:
-            await events.aclose()
-        except BaseException:  # noqa: BLE001
-            pass
-
-
-async def _stream_anthropic_events_impl(
-    openai_stream,
-    model: str,
-    message_id: str,
-):
-    """Re-emit an OpenAI SSE stream as Anthropic Messages stream events.
-
-    Anthropic's event sequence is:
-        message_start -> content_block_start -> content_block_delta*
-        -> content_block_stop -> message_delta -> message_stop
-
-    Text and tool-call deltas map onto separate content blocks; the block index
-    advances when the stream switches between them.
-    """
-    yield _sse(
-        "message_start",
-        {
-            "type": "message_start",
-            "message": {
-                "id": message_id,
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [],
-                "stop_reason": None,
-                "stop_sequence": None,
-                "usage": {"input_tokens": 0, "output_tokens": 0},
-            },
-        },
-    )
-
-    block_index = -1
-    text_block_open = False
-    # Maps an OpenAI tool_call index to the Anthropic content-block index.
-    tool_blocks: dict[int, int] = {}
-    stop_reason = "end_turn"
-    usage: dict[str, Any] = {}
-
-    finish_map = {
-        "stop": "end_turn",
-        "length": "max_tokens",
-        "tool_calls": "tool_use",
-        "function_call": "tool_use",
-        "content_filter": "refusal",
-    }
-
-    try:
-        async for raw in openai_stream:
-            # The OpenAI adapter yields fully-formed SSE lines.
-            if raw and raw.startswith(_CONTENT_HASH_COMMENT):
-                yield raw  # job keys: the usage line's content hash, as an SSE comment
-                continue
-            if not raw or not raw.startswith("data: "):
-                continue
-            payload = raw[len("data: ") :].strip()
-            if not payload or payload == "[DONE]":
-                continue
-            try:
-                chunk = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
-
-            # A provider failure travels through the inner stream as an error chunk
-            # (see stream_normalizer.create_error_sse_chunk). Before this check it
-            # fell into the no-choices `continue` below and the stream ended with a
-            # clean zero-usage message_stop — a fabricated success (issue #2236).
-            # Surface it as Anthropic's own SSE error event and stop.
-            if chunk.get("error"):
-                err = chunk["error"] if isinstance(chunk["error"], dict) else {}
-                if err.get("type") in _NON_FATAL_STREAM_ERROR_TYPES:
-                    continue
-                yield _sse(
-                    "error",
-                    {
-                        "type": "error",
-                        "error": {
-                            "type": _STREAM_ERROR_TYPE_MAP.get(err.get("type"), "api_error"),
-                            # Never fall back to repr-ing the raw error object —
-                            # it may carry internal fields (provider, request_id).
-                            "message": err.get("message") or "upstream provider error",
-                        },
-                    },
-                )
-                await _aclose_stream(openai_stream)
-                return
-
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta = choice.get("delta") or {}
-
-            if choice.get("finish_reason"):
-                stop_reason = finish_map.get(choice["finish_reason"], "end_turn")
-
-            content = delta.get("content")
-            if content:
-                if not text_block_open:
-                    block_index += 1
-                    text_block_open = True
-                    yield _sse(
-                        "content_block_start",
-                        {
-                            "type": "content_block_start",
-                            "index": block_index,
-                            "content_block": {"type": "text", "text": ""},
-                        },
-                    )
-                yield _sse(
-                    "content_block_delta",
-                    {
-                        "type": "content_block_delta",
-                        "index": block_index,
-                        "delta": {"type": "text_delta", "text": content},
-                    },
-                )
-
-            for tool_call in delta.get("tool_calls") or []:
-                tc_index = tool_call.get("index", 0)
-                fn = tool_call.get("function") or {}
-
-                if tc_index not in tool_blocks:
-                    # A tool call starting means any open text block is finished.
-                    if text_block_open:
-                        yield _sse(
-                            "content_block_stop",
-                            {"type": "content_block_stop", "index": block_index},
-                        )
-                        text_block_open = False
-                    block_index += 1
-                    tool_blocks[tc_index] = block_index
-                    yield _sse(
-                        "content_block_start",
-                        {
-                            "type": "content_block_start",
-                            "index": block_index,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": tool_call.get("id", f"toolu_{uuid.uuid4().hex[:16]}"),
-                                "name": fn.get("name", ""),
-                                "input": {},
-                            },
-                        },
-                    )
-
-                arguments = fn.get("arguments")
-                if arguments:
-                    yield _sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": tool_blocks[tc_index],
-                            "delta": {"type": "input_json_delta", "partial_json": arguments},
-                        },
-                    )
-    except Exception:
-        # An upstream failure reaches us either as an error-shaped chunk
-        # (handled above) or as a raised exception on the inner iterator —
-        # a reset provider connection, a read timeout, a transport error.
-        # StreamingResponse has already flushed 200 and possibly content, so
-        # an escaping exception cannot become an HTTP error: the client just
-        # sees the stream stop, which is indistinguishable from a short
-        # successful answer. Same fabricated success as #2236, other door.
-        # CancelledError/GeneratorExit are BaseException and deliberately
-        # excluded — those mean the CLIENT went away, not the provider.
-        logger.exception("Upstream stream raised mid-flight for model %s", model)
-        yield _sse(
-            "error",
-            {
-                "type": "error",
-                # Never surface the exception text — it can carry DSNs,
-                # provider hostnames and request ids.
-                "error": {
-                    "type": "api_error",
-                    "message": "The upstream provider connection failed mid-stream. The response is incomplete.",
-                },
-            },
-        )
-        await _aclose_stream(openai_stream)
-        return
-
-    # Close whichever block is still open.
-    if text_block_open or tool_blocks:
-        yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
-
-    anthropic_usage = {
-        "input_tokens": usage.get("prompt_tokens", 0),
-        "output_tokens": usage.get("completion_tokens", 0),
-    }
-    if usage.get("cache_read_input_tokens"):
-        anthropic_usage["cache_read_input_tokens"] = usage["cache_read_input_tokens"]
-    if usage.get("cache_creation_input_tokens"):
-        anthropic_usage["cache_creation_input_tokens"] = usage["cache_creation_input_tokens"]
-
-    yield _sse(
-        "message_delta",
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-            "usage": anthropic_usage,
-        },
-    )
-    yield _sse("message_stop", {"type": "message_stop"})
 
 
 def _unwrap_chat_result(result):
@@ -453,27 +152,16 @@ def _unwrap_chat_result(result):
         try:
             decoded = json.loads(body.decode())
         except (ValueError, UnicodeDecodeError):
-            raise _anthropic_error(500, "api_error", "unexpected upstream response shape")
+            raise anthropic_error(500, "api_error", "unexpected upstream response shape")
         if isinstance(decoded, dict):
             return decoded
     elif isinstance(body, dict):
         return body
-    raise _anthropic_error(500, "api_error", "unexpected upstream response shape")
+    raise anthropic_error(500, "api_error", "unexpected upstream response shape")
 
 
-@router.post("/messages", tags=["messages"])
-async def create_message(
-    req: AnthropicMessagesRequest,
-    background_tasks: BackgroundTasks,
-    request: Request = None,
-    api_key: str | None = Depends(get_optional_api_key_strict),
-):
-    """Anthropic Messages API endpoint.
-
-    Point Claude Code at the gateway with:
-        ANTHROPIC_BASE_URL=https://api.gatewayz.ai
-        ANTHROPIC_AUTH_TOKEN=<gatewayz key>
-    """
+def _resolve_checked_api_key(request: Request, api_key: str | None) -> str | None:
+    """The caller's key, with the key security checks applied to ``x-api-key``."""
     resolved_key = _resolve_api_key(request, api_key)
     if resolved_key and not api_key:
         # x-api-key bypassed the Bearer dependency; apply the same key security
@@ -491,20 +179,73 @@ async def create_message(
                 lease_sink=lease_sink,
             )
         except ApiKeyLookupUnavailable as e:
-            raise _anthropic_error(
-                503, "api_error", "Authentication temporarily unavailable"
-            ) from e
+            raise anthropic_error(503, "api_error", "Authentication temporarily unavailable") from e
         except ValueError as e:
             if JOB_BUSY in str(e):
-                raise _anthropic_error(429, "rate_limit_error", str(e)) from e
-            raise _anthropic_error(401, "authentication_error", str(e)) from e
+                raise anthropic_error(429, "rate_limit_error", str(e)) from e
+            raise anthropic_error(401, "authentication_error", str(e)) from e
         finally:
             # Released by JobLeaseMiddleware when the response finishes.
             if lease_sink:
                 request.state.job_lease = lease_sink[0]
+    return resolved_key
+
+
+def _start_passthrough(
+    req: AnthropicMessagesRequest, request: Request | None
+) -> anthropic_passthrough.Passthrough | None:
+    """Set up pass-through for a Claude request, or return None.
+
+    The caller's original body goes to the native Anthropic client instead of
+    the one rebuilt from the OpenAI shape; the pipeline still runs on the
+    translated request (credit check, limits, billing).
+    """
+    opt_in = request.headers.get(anthropic_passthrough.OPT_IN_HEADER) if request else None
+    if not (
+        anthropic_passthrough.is_claude_model(req.model)
+        and anthropic_passthrough.passthrough_enabled(opt_in)
+    ):
+        return None
+    original = req.model_dump(exclude_unset=True)
+    passthrough = anthropic_passthrough.Passthrough(
+        body=original,
+        requested_model=req.model,
+        beta=request.headers.get("anthropic-beta") if request else None,
+        version=request.headers.get("anthropic-version") if request else None,
+        loop=asyncio.get_running_loop(),
+        queue=asyncio.Queue() if req.stream else None,
+        dropped_tools=anthropic_passthrough.strip_billed_server_tools(original),
+    )
+    passthrough.binding = anthropic_passthrough.bind(passthrough)
+    return passthrough
+
+
+@router.post("/messages", tags=["messages"])
+async def create_message(
+    req: AnthropicMessagesRequest,
+    background_tasks: BackgroundTasks,
+    request: Request = None,
+    api_key: str | None = Depends(get_optional_api_key_strict),
+):
+    """Anthropic Messages API endpoint.
+
+    Point Claude Code at the gateway with:
+        ANTHROPIC_BASE_URL=https://api.gatewayz.ai
+        ANTHROPIC_AUTH_TOKEN=<gatewayz key>
+    """
+    resolved_key = _resolve_checked_api_key(request, api_key)
+    # Ids from Claude Code's model picker: claude-code/<catalog id>.
+    req.model = strip_claude_code_prefix(req.model)
 
     if not req.messages:
-        raise _anthropic_error(400, "invalid_request_error", "messages must not be empty")
+        raise anthropic_error(400, "invalid_request_error", "messages must not be empty")
+    if anthropic_passthrough.has_file_reference([req.messages, req.system]):
+        # Would make Anthropic read a stored file by id from Gatewayz's account.
+        raise anthropic_error(
+            400,
+            "invalid_request_error",
+            "File references (source type 'file') are not supported; send the content inline.",
+        )
 
     # Anthropic -> OpenAI (internal shape). cache_control markers are preserved
     # by the transformer.
@@ -518,12 +259,48 @@ async def create_message(
         stop_sequences=req.stop_sequences,
         tools=req.tools,
         tool_choice=req.tool_choice,
+        # Only Anthropic understands a cache breakpoint on a tool result.
+        keep_tool_result_cache_control="claude" in req.model.lower(),
+    )
+
+    # The credit pre-checks run on the translated request, where documents
+    # become short placeholders: they also count every input of the client's
+    # own body (documents, images, tool definitions and results), and the
+    # larger estimate is used. A one-hour cache marker is noted for billing.
+    state = getattr(request, "state", None) if request is not None else None
+    if state is not None:
+        setattr(
+            state,
+            INPUT_TOKENS_FLOOR_STATE,
+            estimate_request_input_tokens(
+                req.messages, req.tools, req.tool_choice, system=req.system
+            ),
+        )
+        state.gatewayz_cache_ttl_1h = request_uses_one_hour_cache(
+            req.messages, req.tools, req.system
+        )
+
+    passthrough = _start_passthrough(req, request)
+    if passthrough is None and SAFEGUARDS_FIELD in (req.model_extra or {}):
+        # Refused before the pipeline runs, so nothing is billed for it.
+        raise _safeguards_unsupported()
+    extra_headers = (
+        {"x-gatewayz-dropped": "server_tools"} if passthrough and passthrough.dropped_tools else {}
     )
 
     proxy_request = ProxyRequest(
         model=req.model,
         messages=openai_messages,
         stream=bool(req.stream),
+        # Anthropic streams always end with usage. The chat pipeline sends a
+        # usage chunk only to callers that ask, so without this every
+        # OpenAI-shape provider reported 0 input and 0 output tokens here.
+        **({"stream_options": {"include_usage": True}} if req.stream else {}),
+        # Never on this route. Auto web search rewrites the prompt with an
+        # injected system message and sends the query to a search vendor; an
+        # agent's context is source code and tool output, and it brings its own
+        # tools when it wants to search.
+        auto_web_search=False,
         **openai_params,
     )
 
@@ -550,28 +327,43 @@ async def create_message(
             identity=identity,
         )
     except HTTPException as exc:
-        # Re-wrap gateway errors in Anthropic's envelope so Anthropic SDKs
-        # surface a useful message instead of "unknown error shape".
-        raise _anthropic_error(
-            exc.status_code,
-            _anthropic_error_type(exc.status_code, _detail_code(exc)),
-            _detail_message(exc),
-        ) from exc
+        raise to_anthropic_error(exc) from exc
+    finally:
+        # A streaming response may reach the provider only once its body is
+        # iterated, so the binding stays for the life of this request's context.
+        if passthrough is not None and not req.stream:
+            anthropic_passthrough.unbind(passthrough.binding)
 
     if req.stream:
         if not isinstance(result, StreamingResponse):
-            raise _anthropic_error(
+            raise anthropic_error(
                 500, "api_error", "upstream did not return a stream for a streaming request"
             )
+        events = (
+            relay_passthrough_stream(result.body_iterator, req.model, message_id, passthrough)
+            if passthrough is not None
+            else translate_stream(result.body_iterator, req.model, message_id)
+        )
         return StreamingResponse(
-            _stream_anthropic_events(result.body_iterator, req.model, message_id),
+            events,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
+                **extra_headers,
             },
         )
+
+    content_hash = getattr(getattr(request, "state", None), "gatewayz_content_hash", None)
+    if content_hash:
+        extra_headers = {**extra_headers, CONTENT_HASH_HEADER: content_hash}
+
+    if passthrough is not None and passthrough.used and passthrough.response_json is not None:
+        # Anthropic's own response, as received; only the model id is the
+        # caller's. Billing already ran in the pipeline on the same counts.
+        native_response = {**passthrough.response_json, "model": req.model}
+        return JSONResponse(content=native_response, headers=extra_headers)
 
     openai_response = _unwrap_chat_result(result)
 
@@ -581,11 +373,27 @@ async def create_message(
         stop_sequences=req.stop_sequences,
     )
     anthropic_response["id"] = message_id
-    # Job keys only: the content fingerprint of this request's usage line.
-    content_hash = getattr(getattr(request, "state", None), "gatewayz_content_hash", None)
-    if content_hash:
-        return JSONResponse(content=anthropic_response, headers={CONTENT_HASH_HEADER: content_hash})
+    # Job keys: the content fingerprint of this request's usage line.
+    if extra_headers:
+        return JSONResponse(content=anthropic_response, headers=extra_headers)
     return anthropic_response
+
+
+@router.post("/messages/count_tokens", tags=["messages"])
+async def count_message_tokens(
+    body: AnthropicCountTokensRequest,
+    request: Request = None,
+    api_key: str | None = Depends(get_optional_api_key_strict),
+):
+    """Anthropic ``count_tokens``: how many input tokens a request would use.
+
+    Agent clients call this to keep their context meter accurate. Not billed.
+    Requires a key, so it cannot be used as a free anonymous service.
+    """
+    resolved_key = _resolve_checked_api_key(request, api_key)
+    if not resolved_key:
+        raise anthropic_error(401, "authentication_error", "An API key is required")
+    return {"input_tokens": estimate_input_tokens(body)}
 
 
 @router.get("/messages/health", tags=["messages"])

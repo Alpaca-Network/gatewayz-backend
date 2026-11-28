@@ -1,10 +1,12 @@
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.config.config import Config
+from src.db.api_key_lookup import key_hash_for, masked_key_from_row
 from src.db.chat_completion_requests import get_chat_completion_requests_by_api_key
 from src.db.credit_transactions import (
     get_admin_daily_grant_total,
@@ -43,11 +45,50 @@ from src.services.model_catalog_cache import (
 )
 from src.services.models import get_cached_models
 from src.services.providers import get_cached_providers
+from src.utils.safe_errors import log_internal_error
 
 # Initialize logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# Admin search by API key. New keys are stored as key_hash + ciphertext + last4
+# with no plaintext, so the old ilike on api_keys_new.api_key cannot find them.
+# A 4-character query also matches last4; a full key also matches key_hash.
+# The plaintext ilike stays as a fallback for legacy rows.
+_FULL_API_KEY_RE = re.compile(r"^gw_(?:live|test|staging|dev)_[A-Za-z0-9_-]{20,}$")
+# Characters that are safe inside a PostgREST or=() filter without quoting.
+_KEY_SEARCH_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _api_key_search_filter(api_key: str) -> str | None:
+    """PostgREST ``or`` filter on api_keys_new for an admin key search.
+
+    Returns None when only the legacy plaintext ilike applies (any query that
+    is neither 4 characters nor a full key, or that has unsafe characters).
+    """
+    query = (api_key or "").strip()
+    if not _KEY_SEARCH_SAFE_RE.match(query):
+        return None
+    legacy = f"api_key.ilike.*{query}*"
+    if len(query) == 4:
+        return f"last4.eq.{query},{legacy}"
+    if _FULL_API_KEY_RE.match(query):
+        try:
+            key_hash = key_hash_for(query)
+        except RuntimeError:
+            logger.error("KEY_HASH_SALT is not configured; admin key search uses plaintext only")
+            return None
+        return f"key_hash.eq.{key_hash},{legacy}"
+    return None
+
+
+def _apply_api_key_filter(query, api_key: str):
+    """Filter a users query joined with ``api_keys_new!inner`` by an API key search."""
+    or_filter = _api_key_search_filter(api_key)
+    if or_filter is None:
+        return query.ilike("api_keys_new.api_key", f"%{api_key}%")
+    return query.or_(or_filter, reference_table="api_keys_new")
 
 
 def _with_synthesized_credits(user: dict) -> dict:
@@ -116,7 +157,8 @@ async def create_api_key(request: UserRegistrationRequest):
         )
 
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        public_error, _ = log_internal_error("Failed to create API key", e, logger)
+        raise HTTPException(status_code=400, detail=public_error) from e
     except Exception as e:
         logger.error(f"API key creation failed: {e}")
         raise HTTPException(status_code=500, detail="Internal server error") from e
@@ -195,7 +237,8 @@ async def admin_add_credits(req: AddCreditsRequest, admin_user: dict = Depends(r
     except HTTPException:
         raise
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        public_error, _ = log_internal_error("Failed to add credits", e, logger)
+        raise HTTPException(status_code=400, detail=public_error) from e
     except Exception as e:
         logger.error(f"Add credits failed: {e}")
         raise HTTPException(status_code=500, detail="Internal server error") from e
@@ -281,7 +324,8 @@ async def admin_set_rate_limit(req: SetRateLimitRequest, admin_user: dict = Depe
         }
 
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        public_error, _ = log_internal_error("Failed to set rate limits", e, logger)
+        raise HTTPException(status_code=400, detail=public_error) from e
     except HTTPException:
         raise
     except Exception as e:
@@ -407,8 +451,8 @@ async def admin_debug_models(admin_user: dict = Depends(require_admin)):
         }
 
     except Exception as e:
-        logger.error(f"Failed to debug models and providers: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to debug: {str(e)}") from e
+        public_error, _ = log_internal_error("Failed to debug", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.post("/admin/clear-rate-limit-cache", tags=["admin"])
@@ -433,10 +477,8 @@ async def admin_clear_rate_limit_cache(admin_user: dict = Depends(require_admin)
         }
 
     except Exception as e:
-        logger.error(f"Failed to clear rate limit cache: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to clear rate limit cache: {str(e)}"
-        ) from e
+        public_error, _ = log_internal_error("Failed to clear rate limit cache", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/users/growth", tags=["admin"])
@@ -649,7 +691,11 @@ async def get_users_stats(
     # Optional filters (same as main endpoint)
     email: str | None = Query(None, description="Filter by email (case-insensitive partial match)"),
     api_key: str | None = Query(
-        None, description="Filter by API key (case-insensitive partial match)"
+        None,
+        description=(
+            "Filter by API key: last 4 characters, the full key, or a case-insensitive"
+            " partial match on legacy plaintext keys"
+        ),
     ),
     is_active: bool | None = Query(None, description="Filter by active status (true/false)"),
     # Auth
@@ -698,7 +744,7 @@ async def get_users_stats(
             count_query = count_query.ilike("email", email_pattern)
 
         if api_key:
-            count_query = count_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            count_query = _apply_api_key_filter(count_query, api_key)
 
         if is_active is not None:
             count_query = count_query.eq("is_active", is_active)
@@ -707,7 +753,7 @@ async def get_users_stats(
         count_result = count_query.execute()
         total_users = count_result.count if count_result.count is not None else 0
         logger.info(
-            f"Stats query - Total users: {total_users}, email_pattern: {email_pattern}, api_key: {api_key}, is_active: {is_active}"
+            f"Stats query - Total users: {total_users}, email_pattern: {email_pattern}, api_key filter set: {bool(api_key)}, is_active: {is_active}"
         )
 
         # Build separate queries for role and subscription statistics
@@ -725,7 +771,7 @@ async def get_users_stats(
         if email_pattern:
             role_query = role_query.ilike("email", email_pattern)
         if api_key:
-            role_query = role_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            role_query = _apply_api_key_filter(role_query, api_key)
         if is_active is not None:
             role_query = role_query.eq("is_active", is_active)
 
@@ -753,7 +799,7 @@ async def get_users_stats(
         if email_pattern:
             status_query = status_query.ilike("email", email_pattern)
         if api_key:
-            status_query = status_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            status_query = _apply_api_key_filter(status_query, api_key)
         if is_active is not None:
             status_query = status_query.eq("is_active", is_active)
 
@@ -788,7 +834,7 @@ async def get_users_stats(
         if email_pattern:
             credits_query = credits_query.ilike("email", email_pattern)
         if api_key:
-            credits_query = credits_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            credits_query = _apply_api_key_filter(credits_query, api_key)
         if is_active is not None:
             credits_query = credits_query.eq("is_active", is_active)
 
@@ -822,7 +868,7 @@ async def get_users_stats(
         if email_pattern:
             subscription_query = subscription_query.ilike("email", email_pattern)
         if api_key:
-            subscription_query = subscription_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            subscription_query = _apply_api_key_filter(subscription_query, api_key)
         if is_active is not None:
             subscription_query = subscription_query.eq("is_active", is_active)
 
@@ -866,7 +912,11 @@ async def get_all_users_info(
     # Search filters
     email: str | None = Query(None, description="Filter by email (case-insensitive partial match)"),
     api_key: str | None = Query(
-        None, description="Filter by API key (case-insensitive partial match)"
+        None,
+        description=(
+            "Filter by API key: last 4 characters, the full key, or a case-insensitive"
+            " partial match on legacy plaintext keys"
+        ),
     ),
     is_active: bool | None = Query(None, description="Filter by active status (true/false)"),
     # Pagination
@@ -885,7 +935,8 @@ async def get_all_users_info(
 
     **Search Parameters**:
     - `email`: Case-insensitive partial match (e.g., "john" matches "john@example.com")
-    - `api_key`: Case-insensitive partial match (e.g., "gw_live" matches keys starting with "gw_live")
+    - `api_key`: last 4 characters (matches `last4`), a full key (matched by hash), or a
+      case-insensitive partial match on legacy plaintext keys (e.g., "gw_live")
     - `is_active`: Filter by active status (true = active only, false = inactive only, null = all)
 
     **Pagination**:
@@ -975,7 +1026,7 @@ async def get_all_users_info(
             count_query = count_query.ilike("email", f"%{email}%")
 
         if api_key:
-            count_query = count_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            count_query = _apply_api_key_filter(count_query, api_key)
 
         if is_active is not None:
             count_query = count_query.eq("is_active", is_active)
@@ -986,7 +1037,9 @@ async def get_all_users_info(
             total_users = count_result.count if count_result.count is not None else 0
         except Exception as count_err:
             logger.error(f"Error getting user count: {count_err}")
-            logger.error(f"Filters - email: {email}, api_key: {api_key}, is_active: {is_active}")
+            logger.error(
+                f"Filters - email: {email}, api_key filter set: {bool(api_key)}, is_active: {is_active}"
+            )
             # Fallback to 0 if count fails
             total_users = 0
 
@@ -1012,7 +1065,7 @@ async def get_all_users_info(
             data_query = data_query.ilike("email", f"%{email}%")
 
         if api_key:
-            data_query = data_query.ilike("api_keys_new.api_key", f"%{api_key}%")
+            data_query = _apply_api_key_filter(data_query, api_key)
 
         if is_active is not None:
             data_query = data_query.eq("is_active", is_active)
@@ -1026,7 +1079,9 @@ async def get_all_users_info(
             users_data = result.data if result.data else []
         except Exception as data_err:
             logger.error(f"Error fetching user data: {data_err}")
-            logger.error(f"Filters - email: {email}, api_key: {api_key}, is_active: {is_active}")
+            logger.error(
+                f"Filters - email: {email}, api_key filter set: {bool(api_key)}, is_active: {is_active}"
+            )
             raise HTTPException(
                 status_code=500, detail=f"Failed to fetch users: {str(data_err)}"
             ) from data_err
@@ -1064,14 +1119,15 @@ async def get_all_users_info(
         raise
     except Exception as e:
         logger.error(f"Error getting all users info: {e}")
-        logger.error(f"Filters used - email: {email}, api_key: {api_key}, is_active: {is_active}")
+        logger.error(
+            f"Filters used - email: {email}, api_key filter set: {bool(api_key)}, is_active: {is_active}"
+        )
         logger.error(f"Pagination - limit: {limit}, offset: {offset}")
         import traceback
 
         logger.error(f"Traceback: {traceback.format_exc()}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get users information: {str(e)}"
-        ) from e
+        public_error, _ = log_internal_error("Failed to get users information", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/credit-transactions", tags=["admin"])
@@ -1267,22 +1323,28 @@ async def get_user_by_api_key(
 
         client = get_db()
 
-        # Use PostgreSQL RPC function for fast, indexed lookup
-        logger.info(f"Looking up user by API key: {api_key[:20]}...")
+        # Indexed lookup by key_hash (api_keys_new), then the legacy
+        # users.api_key column only behind API_KEY_PLAINTEXT_FALLBACK. This
+        # replaces the search_user_by_api_key RPC, which matched plaintext.
+        from src.db.api_key_lookup import find_user_row
+        from src.utils.api_key_lookup import mask_api_key_for_logging
 
-        result = client.rpc("search_user_by_api_key", {"search_api_key": api_key}).execute()
+        masked = mask_api_key_for_logging(api_key)
+        logger.info(f"Looking up user by API key: {masked}")
 
-        if not result.data or len(result.data) == 0:
-            raise HTTPException(
-                status_code=404, detail=f"No user found with API key: {api_key[:20]}..."
-            )
+        user_data = find_user_row(
+            client,
+            api_key,
+            "id, username, email, subscription_allowance, purchased_credits, is_active, role, "
+            "subscription_status, created_at",
+        )
 
-        # Extract user and key info from function result
-        user_data = result.data[0]
+        if not user_data:
+            raise HTTPException(status_code=404, detail=f"No user found with API key: {masked}")
 
         # Build user object
         user = {
-            "id": user_data.get("user_id"),
+            "id": user_data.get("id"),
             "username": user_data.get("username"),
             "email": user_data.get("email"),
             "credits": float(user_data.get("subscription_allowance", 0) or 0)
@@ -1302,10 +1364,8 @@ async def get_user_by_api_key(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error looking up user by API key: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to lookup user by API key: {str(e)}"
-        ) from e
+        public_error, _ = log_internal_error("Failed to lookup user by API key", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/api-keys/{api_key_id}", tags=["admin", "api-keys"])
@@ -1339,7 +1399,7 @@ async def get_api_key_details_by_id(api_key_id: int, admin_user: dict = Depends(
       "status": "success",
       "api_key": {
         "id": 123,
-        "api_key": "gw_live_abc123xyz...",
+        "api_key": "gw_live_...x1y2",
         "key_name": "Production Key",
         "environment_tag": "live",
         "is_active": true,
@@ -1394,7 +1454,8 @@ async def get_api_key_details_by_id(api_key_id: int, admin_user: dict = Depends(
         # Build comprehensive response
         response_data = {
             "id": api_key_data.get("id"),
-            "api_key": api_key_data.get("api_key"),  # Full API key string
+            # Masked: the full key is only shown to its owner once, at creation.
+            "api_key": masked_key_from_row(api_key_data),
             "key_name": api_key_data.get("key_name"),
             "environment_tag": api_key_data.get("environment_tag", "live"),
             "is_active": api_key_data.get("is_active", True),
@@ -1430,10 +1491,8 @@ async def get_api_key_details_by_id(api_key_id: int, admin_user: dict = Depends(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error fetching API key details for ID {api_key_id}: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to fetch API key details: {str(e)}"
-        ) from e
+        public_error, _ = log_internal_error("Failed to fetch API key details", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/users/{user_id}", tags=["admin"])
@@ -1609,8 +1668,9 @@ async def delete_users_by_domain(
                     f"from domain {domain} (admin: {admin_user.get('id', 'unknown')})"
                 )
             except Exception as e:
-                logger.error(f"Failed to delete user {user['id']}: {e}")
-                failed_deletions.append({"id": user["id"], "error": str(e)})
+                logger.error(f"Failed to delete user {user['id']} from domain {domain}")
+                public_error, _ = log_internal_error("Failed to delete user", e, logger)
+                failed_deletions.append({"id": user["id"], "error": public_error})
 
         return {
             "status": "success",
@@ -1896,10 +1956,8 @@ async def get_providers_with_requests_admin(admin_user: dict = Depends(require_a
         }
 
     except Exception as e:
-        logger.error(f"Failed to get providers with requests: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get providers with requests: {str(e)}"
-        )
+        public_error, _ = log_internal_error("Failed to get providers with requests", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/monitoring/chat-requests/counts", tags=["admin", "monitoring"])
@@ -1964,8 +2022,8 @@ async def get_request_counts_by_model_admin(admin_user: dict = Depends(require_a
         }
 
     except Exception as e:
-        logger.error(f"Failed to get request counts: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get request counts: {str(e)}")
+        public_error, _ = log_internal_error("Failed to get request counts", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/monitoring/chat-requests/models", tags=["admin", "monitoring"])
@@ -2090,8 +2148,8 @@ async def get_models_with_requests_admin(
         }
 
     except Exception as e:
-        logger.error(f"Failed to get models with requests: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get models with requests: {str(e)}")
+        public_error, _ = log_internal_error("Failed to get models with requests", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/monitoring/chat-requests", tags=["admin", "monitoring"])
@@ -2178,10 +2236,8 @@ async def get_chat_completion_requests_admin(
         }
 
     except Exception as e:
-        logger.error(f"Failed to get chat completion requests: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get chat completion requests: {str(e)}"
-        )
+        public_error, _ = log_internal_error("Failed to get chat completion requests", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/monitoring/chat-requests/summary", tags=["admin", "monitoring"])
@@ -2414,8 +2470,8 @@ async def get_chat_requests_plot_data_admin(
         }
 
     except Exception as e:
-        logger.error(f"Failed to get plot data: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get plot data: {str(e)}")
+        public_error, _ = log_internal_error("Failed to get plot data", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 @router.get("/admin/model-usage-analytics", tags=["admin"])
@@ -2525,10 +2581,8 @@ async def get_model_usage_analytics(
         }
 
     except Exception as e:
-        logger.error(f"Failed to get model usage analytics: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get model usage analytics: {str(e)}"
-        )
+        public_error, _ = log_internal_error("Failed to get model usage analytics", e, logger)
+        raise HTTPException(status_code=500, detail=public_error) from e
 
 
 # ============================================================================

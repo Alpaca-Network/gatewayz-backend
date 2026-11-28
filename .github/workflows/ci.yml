@@ -22,6 +22,10 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
 
+# Least privilege for GITHUB_TOKEN; jobs that need more widen it locally.
+permissions:
+  contents: read
+
 jobs:
   # Job 1: Linting and Code Quality
   lint:
@@ -219,12 +223,14 @@ jobs:
         id: test_run
         env:
           CATEGORY: ${{ matrix.category }}
-          # Test environment variables
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://test-placeholder.invalid' }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || 'test-key' }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY || 'test-key' }}
-          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY || 'test-encryption-key-32-bytes!' }}
-          ADMIN_API_KEY: ${{ secrets.ADMIN_API_KEY || 'test-admin-key' }}
+          # Placeholders only. Unit tests must never reach a real database or
+          # provider: with the production values here, any test that forgot
+          # to mock a write wrote into the production database on every run.
+          SUPABASE_URL: https://test-placeholder.invalid
+          SUPABASE_KEY: test-key
+          OPENROUTER_API_KEY: test-key
+          ENCRYPTION_KEY: test-encryption-key-32-bytes!
+          ADMIN_API_KEY: test-admin-key
         run: |
           # Build test path array from space-separated paths
           IFS=' ' read -ra PATHS <<< "${{ matrix.paths }}"
@@ -441,7 +447,7 @@ jobs:
 
       - name: Upload merged coverage to Codecov
         if: always()
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4.6.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           file: ./coverage.xml
@@ -492,9 +498,9 @@ jobs:
 
       - name: Verify Railway config
         run: |
-          # Check Railway config files exist
-          test -f railway.json && echo "✅ railway.json exists"
-          test -f railway.toml && echo "✅ railway.toml exists"
+          # Build and start files Railway uses. Service settings (start command,
+          # health check, replicas, crons) live in the Railway dashboard, not in
+          # config files: no service reads railway.json / railway.toml.
           test -f nixpacks.toml && echo "✅ nixpacks.toml exists"
           test -f start.sh && echo "✅ start.sh exists"
           echo "✅ Railway deployment config verified"
@@ -505,6 +511,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [lint, security, coverage, build]
     if: github.event_name == 'push'
+    permissions:
+      contents: read
+      pull-requests: write # "Comment on PR" step (issues.createComment on a PR)
 
     steps:
       - name: Checkout code

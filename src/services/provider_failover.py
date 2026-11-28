@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 
@@ -87,6 +88,36 @@ def _get_failover_priority() -> tuple[str, ...]:
 FALLBACK_ELIGIBLE_PROVIDERS = set(FALLBACK_PROVIDER_PRIORITY)
 # Include 402 (Payment Required) to allow failover when provider credits are exhausted
 FAILOVER_STATUS_CODES = {401, 402, 403, 404, 502, 503, 504}
+
+
+def _upstream_error_message(exc: Exception) -> str:
+    """The provider's own error text, without the SDK's wrapping.
+
+    OpenAI-compatible SDK errors keep the parsed body in ``exc.body``; its
+    ``error.message`` is the sentence the caller needs ("Unsupported parameter:
+    'logprobs' is not supported with this model."). ``str(exc)`` instead gives
+    "Error code: 400 - {'error': {...}}", a Python dict dump.
+    """
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error") if isinstance(body.get("error"), dict) else body
+        message = inner.get("message") if isinstance(inner, dict) else None
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    return getattr(exc, "message", None) or str(exc)
+
+
+class ProviderRejectedRequest(HTTPException):
+    """The provider answered that the request itself is invalid (upstream 400).
+
+    Not a provider failure: another provider would reject the same request, or,
+    worse, answer with its own "model not found", which then replaced the real
+    reason in the response (production 2026-11-26: every GPT-5 request with a
+    parameter OpenAI rejects came back as "Model 'openai/gpt-5.5' not found").
+    Failover must stop on it and circuit breakers must not count it.
+    """
+
+
 _OPENROUTER_SUFFIX_LOCKS = {"exacto", "free", "extended"}
 _OPENROUTER_ONLY_PREFIX_LOCKS = ("openrouter/",)  # Models that can ONLY use OpenRouter
 # Models that should try native provider first, then OpenRouter as fallback.
@@ -683,6 +714,15 @@ def _map_provider_error_impl(
                 detail=f"{provider} returned no response candidates. Trying alternative providers.",
             )
 
+        # An unreadable upstream body is the provider's fault, not the
+        # caller's: 502, so the next provider is tried. As a 400 it would end
+        # the request (ProviderRejectedRequest stops failover).
+        if isinstance(exc, json.JSONDecodeError):
+            return HTTPException(
+                status_code=502,
+                detail=f"Provider '{provider}' returned an unreadable response for model '{model}'",
+            )
+
         # Other ValueErrors are treated as bad requests (sanitized: never leak
         # raw URLs/tokens embedded in upstream error text)
         return HTTPException(
@@ -726,7 +766,7 @@ def _map_provider_error_impl(
             # Extract actual error message from BadRequestError. The raw
             # response body is logged server-side only — provider bodies can
             # embed key ids, internal URLs, and infra details.
-            error_msg = getattr(exc, "message", None) or str(exc)
+            error_msg = _upstream_error_message(exc)
             try:
                 if hasattr(exc, "response") and exc.response:
                     response_text = getattr(exc.response, "text", None)
@@ -806,7 +846,7 @@ def _map_provider_error_impl(
             # Extract actual error message from BadRequestError. The raw
             # response body is logged server-side only — provider bodies can
             # embed key ids, internal URLs, and infra details.
-            error_msg = getattr(exc, "message", None) or str(exc)
+            error_msg = _upstream_error_message(exc)
             try:
                 if hasattr(exc, "response") and exc.response:
                     response_text = getattr(exc.response, "text", None)
@@ -878,6 +918,15 @@ def _map_provider_error_impl(
                         status,
                         response_body,
                     )
+                    # The provider's own sentence when the body is a JSON error,
+                    # not the raw JSON.
+                    try:
+                        parsed = json.loads(response_body)
+                        inner = parsed.get("error") if isinstance(parsed, dict) else None
+                        if isinstance(inner, dict) and inner.get("message"):
+                            response_body = str(inner["message"])
+                    except ValueError:
+                        pass
                     error_detail += (
                         f": {sanitize_provider_error_for_user(response_body, max_length=200)}"
                     )

@@ -12,9 +12,10 @@ from fastapi.testclient import TestClient
 
 import src.routes.wallet_auth_cardano as cardano_routes
 from src.main import app
-from src.security.deps import get_user_id
-from src.services.delegation import cip8, eligibility
-from tests.services.delegation.test_cip8 import _cose_key_hex, _raw_public, _sign1_hex
+from src.security.deps import get_account_owner_id, get_user_id
+from src.services.discount_credits import payment_method
+from src.services.wallet import cip8, eligibility
+from tests.services.wallet.test_cip8 import _cose_key_hex, _raw_public, _sign1_hex
 
 client = TestClient(app)
 USER_ID = 42
@@ -25,15 +26,23 @@ _ELIGIBLE = {
     "attestation_version": eligibility.ATTESTATION_VERSION,
 }
 
+_HAS_PAYMENT_METHOD = {"has_payment_method": True, "paid_balance": True, "card": False}
+_NO_PAYMENT_METHOD = {"has_payment_method": False, "paid_balance": False, "card": False}
+
 
 @pytest.fixture(autouse=True)
 def _overrides():
     saved = dict(app.dependency_overrides)
     app.dependency_overrides[get_user_id] = lambda: USER_ID
+    app.dependency_overrides[get_account_owner_id] = lambda: USER_ID
     app.dependency_overrides[cardano_routes.cardano_link_rl] = lambda: None
     app.dependency_overrides[cardano_routes.cardano_link_nonce_rl] = lambda: None
-    # The account has attested it is not a US / Canadian person.
-    with patch.object(eligibility, "get_eligibility", return_value=_ELIGIBLE):
+    # The account has attested it is not a US / Canadian person, and has a
+    # payment method (a paid balance).
+    with (
+        patch.object(eligibility, "get_eligibility", return_value=_ELIGIBLE),
+        patch.object(payment_method, "payment_method_status", return_value=_HAS_PAYMENT_METHOD),
+    ):
         yield
     app.dependency_overrides.clear()
     app.dependency_overrides.update(saved)
@@ -74,6 +83,8 @@ def test_nonce_stores_and_returns_the_exact_message(wallet):
     assert bytes.fromhex(data["payload_hex"]).decode() == data["message"]
     assert data["nonce"] in data["message"] and wallet[2] in data["message"]
     assert f"account {USER_ID}" in data["message"]
+    # Says what signing does, so a user shown it elsewhere can tell (phishing).
+    assert "Discount credits" in data["message"] and "Only sign this on" in data["message"]
     assert set(data) == {"nonce", "message", "payload_hex", "expires_at"}
 
 
@@ -86,7 +97,7 @@ def test_nonce_rejects_testnet_and_payment_addresses():
             assert response.status_code == 422
 
 
-def test_valid_proof_links_as_cip34_and_pays_pending(wallet):
+def test_valid_proof_links_as_cip34(wallet):
     message = cardano_routes.build_cardano_link_message(
         USER_ID, wallet[2], "n1", cardano_routes.datetime.now(cardano_routes.UTC)
     )
@@ -95,7 +106,6 @@ def test_valid_proof_links_as_cip34_and_pays_pending(wallet):
         patch.object(cardano_routes, "get_redis_client", return_value=_redis(message)),
         patch.object(cardano_routes, "get_wallet", return_value=None),
         patch.object(cardano_routes, "link_wallet", return_value=row) as link,
-        patch.object(cardano_routes, "_pay_pending_delegation_rewards") as pay,
     ):
         response = client.post("/auth/wallet/cardano/link", json=_proof(wallet, message))
     assert response.status_code == 200
@@ -103,7 +113,6 @@ def test_valid_proof_links_as_cip34_and_pays_pending(wallet):
     args, kwargs = link.call_args
     assert args == (USER_ID, wallet[2])
     assert kwargs == {"source": "cip30", "make_primary": False, "chain_namespace": "cip34"}
-    pay.assert_called_once_with(wallet[2], USER_ID)
 
 
 def test_replayed_or_expired_nonce_is_rejected(wallet):
@@ -153,6 +162,7 @@ def test_address_linked_to_another_account_is_409(wallet):
 
 def test_requires_a_caller():
     app.dependency_overrides.pop(get_user_id, None)
+    app.dependency_overrides.pop(get_account_owner_id, None)
     response = client.post("/auth/wallet/cardano/nonce", json={"stake_address": "stake1x"})
     assert response.status_code in (401, 403, 422)
 
@@ -172,7 +182,7 @@ def test_unlink_accepts_a_stake_address(wallet):
     unlink.assert_called_once_with(USER_ID, wallet[2])
 
 
-# -- US / Canada block (src/services/delegation/eligibility.py) ------------------------
+# -- US / Canada block (src/services/wallet/eligibility.py) ----------------------------
 
 
 def test_not_attested_is_refused_before_anything_is_signed_or_linked(wallet):
@@ -205,11 +215,11 @@ def test_attestation_in_the_request_is_recorded_and_passes(wallet):
         )
     assert response.status_code == 200
     record.assert_called_once_with(USER_ID, eligibility.ATTESTATION_VERSION, None)
-    assert audit.call_args.kwargs["action"] == "delegation.eligibility.attested"
+    assert audit.call_args.kwargs["action"] == "wallet.eligibility.attested"
 
 
 def test_restricted_country_is_refused_even_with_attestation(wallet, monkeypatch):
-    monkeypatch.setattr(eligibility.Config, "DELEGATION_COUNTRY_HEADER", "cf-ipcountry")
+    monkeypatch.setattr(eligibility.Config, "WALLET_LINK_COUNTRY_HEADER", "cf-ipcountry")
     with (
         patch.object(eligibility, "mark_restricted", return_value=True) as restrict,
         patch.object(eligibility, "record_audit"),
@@ -240,3 +250,65 @@ def test_restricted_account_can_still_unlink(wallet):
         response = client.delete(f"/auth/wallets/{wallet[2]}")
     assert response.status_code == 200
     unlink.assert_called_once_with(USER_ID, wallet[2])
+
+
+def test_nonce_without_a_payment_method_is_402_before_anything_is_signed(wallet):
+    redis_client = _redis()
+    with (
+        patch.object(payment_method, "payment_method_status", return_value=_NO_PAYMENT_METHOD),
+        patch.object(cardano_routes, "get_redis_client", return_value=redis_client),
+    ):
+        response = client.post("/auth/wallet/cardano/nonce", json={"stake_address": wallet[2]})
+    assert response.status_code == 402
+    error = response.json()["error"]
+    assert (error["type"], error["code"], error["status"]) == (
+        "payment_method_required",
+        "PAYMENT_METHOD_REQUIRED",
+        402,
+    )
+    assert "payment method" in error["message"]
+    redis_client.setex.assert_not_called()
+
+
+def test_link_without_a_payment_method_is_402_and_links_nothing(wallet):
+    message = cardano_routes.build_cardano_link_message(
+        USER_ID, wallet[2], "n1", cardano_routes.datetime.now(cardano_routes.UTC)
+    )
+    redis_client = _redis(message)
+    with (
+        patch.object(payment_method, "payment_method_status", return_value=_NO_PAYMENT_METHOD),
+        patch.object(cardano_routes, "get_redis_client", return_value=redis_client),
+        patch.object(cardano_routes, "link_wallet") as link,
+    ):
+        response = client.post("/auth/wallet/cardano/link", json=_proof(wallet, message))
+    assert response.status_code == 402
+    assert response.json()["error"]["type"] == "payment_method_required"
+    link.assert_not_called()
+    # The one-time message is not consumed: the user can retry after adding one.
+    redis_client.getdel.assert_not_called()
+
+
+def test_link_when_the_payment_method_check_fails_is_503(wallet):
+    with (
+        patch.object(payment_method, "payment_method_status", return_value=None),
+        patch.object(cardano_routes, "link_wallet") as link,
+    ):
+        response = client.post("/auth/wallet/cardano/link", json=_proof(wallet, "anything"))
+    assert response.status_code == 503
+    link.assert_not_called()
+
+
+def test_link_with_a_card_on_file_links(wallet):
+    message = cardano_routes.build_cardano_link_message(
+        USER_ID, wallet[2], "n1", cardano_routes.datetime.now(cardano_routes.UTC)
+    )
+    card_only = {"has_payment_method": True, "paid_balance": False, "card": True}
+    row = {"wallet_address": wallet[2], "chain_namespace": "cip34", "source": "cip30"}
+    with (
+        patch.object(payment_method, "payment_method_status", return_value=card_only),
+        patch.object(cardano_routes, "get_redis_client", return_value=_redis(message)),
+        patch.object(cardano_routes, "get_wallet", return_value=None),
+        patch.object(cardano_routes, "link_wallet", return_value=row),
+    ):
+        response = client.post("/auth/wallet/cardano/link", json=_proof(wallet, message))
+    assert response.status_code == 200

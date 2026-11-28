@@ -26,7 +26,7 @@ from src.utils.ssrf_guard import PinnedPublicIPTransport
 
 logger = logging.getLogger(__name__)
 
-EVENTS = frozenset({"job.closed", "verify.case.updated"})
+EVENTS = frozenset({"job.closed", "verify.case.updated", "job.dispute.updated"})
 MAX_CONSECUTIVE_FAILURES = 20
 _BACKOFF_S = (0.0, 2.0, 8.0)
 
@@ -94,6 +94,22 @@ def _deliver_one(
             logger.info("webhook %s delivery error: %s", hook.get("id"), type(e).__name__)
             status = None
     return status
+
+
+_EMIT_POOL = None
+
+
+def emit_in_background(user_id: int, event_type: str, data: dict[str, Any]) -> None:
+    """Deliver without making the caller wait. Pollers use this so one customer's slow
+    endpoint (3 tries x 10 s per hook) cannot stall everyone else's cases and disputes."""
+    global _EMIT_POOL
+    if event_type not in EVENTS:
+        raise ValueError(f"unknown event {event_type}")
+    if _EMIT_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _EMIT_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="webhook-emit")
+    _EMIT_POOL.submit(emit, user_id, event_type, data)
 
 
 def emit(user_id: int, event_type: str, data: dict[str, Any], sleep=time.sleep) -> int:
