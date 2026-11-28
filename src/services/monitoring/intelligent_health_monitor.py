@@ -50,6 +50,14 @@ _OUTPUT_BUDGET_EXHAUSTED_PATTERNS = (
 )
 
 
+def _has_credential(headers: dict[str, str]) -> bool:
+    """True when the probe headers carry a provider credential."""
+    auth = (headers.get("Authorization") or "").strip()
+    if headers.get("x-api-key"):
+        return True
+    return auth.lower().startswith("bearer ") and bool(auth[7:].strip())
+
+
 def _is_output_budget_exhausted(body: str | None) -> bool:
     """True when a 400 body says the model ran out of *our* token budget."""
     text = (body or "").lower()
@@ -730,6 +738,14 @@ class IntelligentHealthMonitor:
 
             # Get authentication headers
             headers = await self._get_auth_headers(gateway)
+            if not _has_credential(headers):
+                # No key for this gateway in THIS process. Sending the probe
+                # anyway guarantees a 401 that is then recorded as
+                # "unauthorized" -- a statement about the provider's answer
+                # when the provider was never given a key to judge. Skip it
+                # (nothing is recorded) and say so once per gateway.
+                self._warn_missing_credential(gateway)
+                return None
             headers["Content-Type"] = "application/json"
             headers["User-Agent"] = "GatewayzHealthMonitor/2.0"
 
@@ -895,7 +911,14 @@ class IntelligentHealthMonitor:
         # Fallback to hardcoded key mapping
         from src.config import Config
 
+        # Every gateway on the production roster must be here. openai, anthropic
+        # and moonshot were missing, so whenever the registry could not name
+        # their key (no api_key_env_var on the providers row, registry
+        # unavailable) their probes went out with no credentials at all.
         _fallback_key_mapping = {
+            "openai": getattr(Config, "OPENAI_API_KEY", None),
+            "anthropic": getattr(Config, "ANTHROPIC_API_KEY", None),
+            "moonshot": getattr(Config, "MOONSHOT_API_KEY", None),
             "openrouter": getattr(Config, "OPENROUTER_API_KEY", None),
             "featherless": getattr(Config, "FEATHERLESS_API_KEY", None),
             "deepinfra": getattr(Config, "DEEPINFRA_API_KEY", None),
@@ -908,9 +931,26 @@ class IntelligentHealthMonitor:
 
         api_key = _fallback_key_mapping.get(gateway)
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            if gateway == "anthropic":
+                headers["x-api-key"] = api_key
+                headers["anthropic-version"] = "2023-06-01"
+            else:
+                headers["Authorization"] = f"Bearer {api_key}"
 
         return headers
+
+    def _warn_missing_credential(self, gateway: str) -> None:
+        """Log once per gateway per process that probes are skipped for lack of a key."""
+        warned = self.__dict__.setdefault("_missing_credential_warned", set())
+        if gateway in warned:
+            return
+        warned.add(gateway)
+        logger.warning(
+            "Health probes for gateway '%s' skipped: no API key resolved in this "
+            "process (registry api_key_env_var and fallback both empty). Nothing is "
+            "recorded for these models until a key is configured.",
+            gateway,
+        )
 
     async def _process_health_check_result(self, result: HealthCheckResult):
         """

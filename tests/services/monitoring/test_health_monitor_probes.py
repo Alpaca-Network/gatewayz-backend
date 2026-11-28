@@ -223,3 +223,80 @@ class TestOutputBudgetExhaustedIsAlive:
         )
 
         assert _is_output_budget_exhausted(body) is False
+
+
+class TestMissingCredential:
+    """A probe with no key can only ever get a 401. Recording that as
+    "unauthorized" describes our own configuration as a provider's answer."""
+
+    @pytest.fixture
+    def no_registry_key(self, monkeypatch):
+        monkeypatch.setattr("src.services.gateway_registry.get_provider_api_key", lambda slug: None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "gateway,attr",
+        [
+            ("openai", "OPENAI_API_KEY"),
+            ("moonshot", "MOONSHOT_API_KEY"),
+            ("xai", "XAI_API_KEY"),
+        ],
+    )
+    async def test_fallback_covers_roster_gateways(
+        self, monitor, monkeypatch, no_registry_key, gateway, attr
+    ):
+        from src.config import Config
+
+        monkeypatch.setattr(Config, attr, "sk-fallback", raising=False)
+
+        headers = await monitor._get_auth_headers(gateway)
+
+        assert headers["Authorization"] == "Bearer sk-fallback"
+
+    @pytest.mark.asyncio
+    async def test_anthropic_fallback_uses_x_api_key(self, monitor, monkeypatch, no_registry_key):
+        from src.config import Config
+
+        monkeypatch.setattr(Config, "ANTHROPIC_API_KEY", "sk-fallback", raising=False)
+
+        headers = await monitor._get_auth_headers("anthropic")
+
+        assert headers["x-api-key"] == "sk-fallback"
+        assert headers["anthropic-version"] == "2023-06-01"
+        assert "Authorization" not in headers
+
+    @pytest.mark.asyncio
+    async def test_probe_without_key_is_skipped_not_sent(self, monitor, monkeypatch):
+        async def _no_headers(gateway):
+            return {}
+
+        monkeypatch.setattr(monitor, "_get_auth_headers", _no_headers)
+        monkeypatch.setattr(monitor, "_get_gateway_endpoint", lambda gw: "https://x.invalid/chat")
+
+        class _Boom:
+            def __init__(self, *a, **k):
+                raise AssertionError("no request may be sent without a credential")
+
+        monkeypatch.setattr(
+            "src.services.monitoring.intelligent_health_monitor.httpx.AsyncClient", _Boom
+        )
+
+        result = await monitor._check_model_health(
+            {"provider": "openai", "model": "openai/gpt-4o", "gateway": "openai"}
+        )
+
+        assert result is None
+
+    @pytest.mark.parametrize(
+        "headers,expected",
+        [
+            ({"Authorization": "Bearer sk-x"}, True),
+            ({"x-api-key": "sk-x"}, True),
+            ({"Authorization": "Bearer "}, False),
+            ({}, False),
+        ],
+    )
+    def test_has_credential(self, headers, expected):
+        from src.services.monitoring.intelligent_health_monitor import _has_credential
+
+        assert _has_credential(headers) is expected
