@@ -648,6 +648,13 @@ class Config:
     ).lower() in {"1", "true", "yes"}
     # Default: once every 1440 minutes (24h) — nightly.
     PRICING_DRIFT_INTERVAL_MINUTES = int(os.environ.get("PRICING_DRIFT_INTERVAL_MINUTES", "1440"))
+    # POST /auth/register: unauthenticated email + username registration that
+    # returns an API key and sends a welcome email, with no email verification.
+    # No first-party client uses it (accounts come from Privy / wallet sign-in),
+    # so it is off unless explicitly re-enabled.
+    ENABLE_PUBLIC_EMAIL_REGISTRATION = os.environ.get(
+        "ENABLE_PUBLIC_EMAIL_REGISTRATION", "false"
+    ).lower() in {"1", "true", "yes"}
     # Reject inference requests for models without a row in model_pricing.
     REQUIRE_MODEL_PRICING = os.environ.get("REQUIRE_MODEL_PRICING", "true").lower() in {
         "1",
