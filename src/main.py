@@ -542,6 +542,10 @@ def create_app() -> FastAPI:
             "Admin Staff Management",
         ),  # Phase A2 -- superadmin-gated staff CRUD + invites
         ("admin_audit", "Admin Audit Log"),  # Phase A3 -- GET /admin/audit
+        # Superadmin user actions for the panel (edit, soft-delete, paid credits,
+        # status, tier, plan, trial) plus the system rate-limit config and the
+        # Hugging Face cache refresh.
+        ("admin_user_actions", "Admin User Actions"),
         (
             "admin_coupons",
             "Admin Coupons Management",
