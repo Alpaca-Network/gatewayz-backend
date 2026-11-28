@@ -923,6 +923,36 @@
       "completion": "25",
       "request": "0",
       "image": "0"
+    },
+    "anthropic/claude-opus-5-5": {
+      "prompt": "4",
+      "completion": "20",
+      "request": "0",
+      "image": "0"
+    },
+    "anthropic/claude-sonnet-5-5": {
+      "prompt": "2",
+      "completion": "10",
+      "request": "0",
+      "image": "0"
+    },
+    "anthropic/claude-haiku-5-5": {
+      "prompt": "0.10",
+      "completion": "0.50",
+      "request": "0",
+      "image": "0"
+    },
+    "anthropic/claude-fable-5-2": {
+      "prompt": "8",
+      "completion": "40",
+      "request": "0",
+      "image": "0"
+    },
+    "anthropic/claude-fable-5-1": {
+      "prompt": "10",
+      "completion": "50",
+      "request": "0",
+      "image": "0"
     }
   },
   "simplismart": {
