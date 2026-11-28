@@ -77,7 +77,7 @@ async def get_all_circuit_breaker_states():
         logger.error(f"Failed to get circuit breaker states: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retrieve circuit breaker states: {str(e)}",
+            detail="Failed to retrieve circuit breaker states",
         )
 
 
@@ -113,7 +113,7 @@ async def get_circuit_breaker_state(provider: str):
         logger.error(f"Failed to get circuit breaker state for {provider}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retrieve circuit breaker state: {str(e)}",
+            detail="Failed to retrieve circuit breaker state",
         )
 
 
@@ -175,7 +175,7 @@ async def reset_provider_circuit_breaker(provider: str):
         logger.error(f"Failed to reset circuit breaker for {provider}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to reset circuit breaker: {str(e)}",
+            detail="Failed to reset circuit breaker",
         )
 
 
@@ -225,5 +225,5 @@ async def reset_all_provider_circuit_breakers():
         logger.error(f"Failed to reset all circuit breakers: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to reset circuit breakers: {str(e)}",
+            detail="Failed to reset circuit breakers",
         )

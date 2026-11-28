@@ -226,7 +226,8 @@ def validate_api_key_security(
         ValueError: With specific reason for rejection
     """
     # Short-circuit in test environments where Supabase isn't available.
-    if Config.IS_TESTING or os.environ.get("TESTING", "").lower() in {"1", "true", "yes"}:
+    # Never in production (see Config.test_auth_bypass_allowed).
+    if Config.test_auth_bypass_allowed():
         return api_key
 
     from src.config.supabase_config import get_supabase_client

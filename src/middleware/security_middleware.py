@@ -28,6 +28,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
+from src.config.config import Config
 from src.services.prometheus_metrics import rate_limited_requests
 
 logger = logging.getLogger(__name__)
@@ -575,7 +576,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         ip_limit = self._get_effective_limit(DEFAULT_IP_LIMIT, user_tier)
 
         # 1. Check IP-based limit (skip for authenticated users and test environment)
-        _skip_rate_limit = os.environ.get("TESTING") == "true"
+        _skip_rate_limit = os.environ.get("TESTING") == "true" and not Config.IS_PRODUCTION
         if (
             not _skip_rate_limit
             and not is_authenticated

@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from src.security.deps import get_api_key
+from src.security.deps import get_api_key, require_admin
 from src.services.model_availability import ModelAvailability, availability_service
 
 logger = logging.getLogger(__name__)
@@ -233,7 +233,10 @@ async def get_availability_summary(api_key: str = Depends(get_api_key)):
     tags=["availability", "admin"],
 )
 async def set_maintenance_mode(
-    model_id: str, gateway: str, until: datetime, api_key: str = Depends(get_api_key)
+    model_id: str,
+    gateway: str,
+    until: datetime,
+    _admin_user: dict[str, Any] = Depends(require_admin),
 ):
     """
     Set maintenance mode for a model
@@ -258,7 +261,9 @@ async def set_maintenance_mode(
     response_model=dict[str, Any],
     tags=["availability", "admin"],
 )
-async def clear_maintenance_mode(model_id: str, gateway: str, api_key: str = Depends(get_api_key)):
+async def clear_maintenance_mode(
+    model_id: str, gateway: str, _admin_user: dict[str, Any] = Depends(require_admin)
+):
     """
     Clear maintenance mode for a model
 
@@ -279,7 +284,7 @@ async def clear_maintenance_mode(model_id: str, gateway: str, api_key: str = Dep
 @router.post(
     "/availability/monitoring/start", response_model=dict[str, Any], tags=["availability", "admin"]
 )
-async def start_availability_monitoring(api_key: str = Depends(get_api_key)):
+async def start_availability_monitoring(_admin_user: dict[str, Any] = Depends(require_admin)):
     """
     Start availability monitoring service
 
@@ -301,7 +306,7 @@ async def start_availability_monitoring(api_key: str = Depends(get_api_key)):
 @router.post(
     "/availability/monitoring/stop", response_model=dict[str, Any], tags=["availability", "admin"]
 )
-async def stop_availability_monitoring(api_key: str = Depends(get_api_key)):
+async def stop_availability_monitoring(_admin_user: dict[str, Any] = Depends(require_admin)):
     """
     Stop availability monitoring service
 

@@ -206,7 +206,7 @@ async def execute_tool_endpoint(
 
     except Exception as e:
         logger.exception(f"Tool execution failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Tool execution failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Tool execution failed")
 
 
 @router.post("/search/augment")

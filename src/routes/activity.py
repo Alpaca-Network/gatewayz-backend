@@ -75,9 +75,7 @@ async def get_activity_stats(
 
     except Exception as e:
         logger.error(f"Error getting activity stats: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to retrieve activity statistics: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to retrieve activity statistics") from e
 
 
 @router.get("/log")
@@ -181,6 +179,4 @@ async def get_activity_log(
 
     except Exception as e:
         logger.error(f"Error getting activity log: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to retrieve activity log: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to retrieve activity log") from e

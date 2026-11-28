@@ -74,7 +74,7 @@ async def get_plans():
 
     except Exception as e:
         logger.error(f"Error getting plans: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Internal server error") from e
 
 
 @router.get("/plans/{plan_id}", response_model=PlanResponse, tags=["plans"])
