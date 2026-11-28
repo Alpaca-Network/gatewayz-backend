@@ -57,9 +57,8 @@ def test_config_is_public_and_has_no_rpc_url():
     assert "fake-token" not in r.text and "rpc.example" not in r.text
     chains = r.json()["data"]["chains"]
     assert [c["chain"] for c in chains] == ["base"]  # ethereum has no RPC URL here
-    assert chains[0]["tokens"][0]["contract_address"] == (
-        "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-    )
+    base_usdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+    assert chains[0]["tokens"][0]["contract_address"] == base_usdc
     assert chains[0]["required_confirmations"] == 30
 
 

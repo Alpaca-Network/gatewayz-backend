@@ -109,12 +109,7 @@ def list_claims_for_user(
     """The account's recorded transfers, newest first. Raises
     CryptoTopupDBError on a database error."""
     try:
-        query = (
-            get_supabase_client()
-            .table(_TABLE)
-            .select(PUBLIC_COLUMNS)
-            .eq("user_id", user_id)
-        )
+        query = get_supabase_client().table(_TABLE).select(PUBLIC_COLUMNS).eq("user_id", user_id)
         if tx_hash:
             query = query.eq("tx_hash", tx_hash)
         result = query.order("created_at", desc=True).limit(limit).execute()
