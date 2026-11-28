@@ -797,11 +797,15 @@ def public_config() -> dict[str, Any]:
         "claim_endpoint": "POST /v1/credits/crypto/claim",
         "requirements": [
             "Send an ERC-20 transfer of a listed token to the chain's treasury_address.",
-            "Send it from a wallet linked to your Gatewayz account (SIWE sign-in or "
-            "/auth/wallet/link). "
-            "Transfers from exchanges or unlinked wallets cannot be credited.",
-            "Then call the claim endpoint with {chain, tx_hash}; a 202 means retry after "
-            "retry_after_seconds.",
+            (
+                "Send it from a wallet linked to your Gatewayz account (SIWE sign-in or "
+                "/auth/wallet/link). Transfers from exchanges or unlinked wallets cannot "
+                "be credited."
+            ),
+            (
+                "Then call the claim endpoint with {chain, tx_hash}; a 202 means retry "
+                "after retry_after_seconds."
+            ),
         ],
     }
 
