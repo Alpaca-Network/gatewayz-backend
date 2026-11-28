@@ -195,7 +195,8 @@ class TestChatCompletionsE2E:
 
         assert response.status_code == 422  # Validation error
         data = response.json()
-        assert "detail" in data
+        assert data["error"]["code"] == "invalid_request"
+        assert data["error"]["param"] == "messages"
 
     def test_chat_completions_invalid_role(self, client: TestClient, auth_headers: dict):
         """Test chat completion with invalid message role."""

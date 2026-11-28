@@ -219,7 +219,7 @@ def test_error_help_links_are_live_pages():
         for dead in DEAD_LINKS:
             assert dead not in text, f"{dead} in {module.__name__}"
     # docs.gatewayz.ai/api (no trailing path) is dead too.
-    assert "docs.gatewayz.ai/api\"" not in Path(utils_errors.__file__).read_text()
+    assert 'docs.gatewayz.ai/api"' not in Path(utils_errors.__file__).read_text()
     assert "docs.gatewayz.ai/api " not in Path(utils_errors.__file__).read_text()
 
 
