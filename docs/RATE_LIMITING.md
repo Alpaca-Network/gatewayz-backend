@@ -69,27 +69,7 @@ VELOCITY_MIN_REQUESTS = 100          # Minimum sample size before activation
 - Response headers include: `X-Velocity-Mode-Active: true`, `X-Velocity-Mode-Until: <timestamp>`
 - Logs show: `[VELOCITY MODE]` indicator
 
-**Monitoring Endpoint**: `GET /velocity-mode-status`
-
-**Example Response**:
-```json
-{
-  "active": true,
-  "until": 1738765432,
-  "trigger_count": 3,
-  "current_error_rate": 0.28,
-  "limits": {
-    "normal": {
-      "default_ip": 300,
-      "strict_ip": 60
-    },
-    "velocity": {
-      "default_ip": 150,
-      "strict_ip": 30
-    }
-  }
-}
-```
+**Monitoring**: the `velocity_mode_active` gauge and `velocity_mode_activations_total` counter on `/metrics` (Prometheus; needs the metrics bearer token), the `X-Velocity-Mode-Active` / `X-Velocity-Mode-Until` response headers, and the `velocity_mode_events` table. (The old `GET /velocity-mode-status` endpoint was removed.)
 
 ### 1.4 Rate Limit Headers
 
@@ -277,10 +257,7 @@ rate_limited_requests_total{limit_type="api_key"} 789
 
 ### Monitoring Endpoints
 
-**Velocity Mode Status**: `GET /velocity-mode-status`
-```bash
-curl https://api.gatewayz.ai/velocity-mode-status
-```
+**Velocity Mode Status**: `velocity_mode_active` on `GET /metrics` (Prometheus gauge, 1 = active)
 
 **System Health**: `GET /health`
 ```bash
@@ -318,11 +295,9 @@ curl https://api.gatewayz.ai/metrics
    - Authenticated users bypass IP limits
 
 3. **Check Velocity Mode Status**:
-   ```bash
-   curl https://api.gatewayz.ai/velocity-mode-status
-   ```
-
-   If `active: true`, wait until `until` timestamp expires.
+   Look at the `X-Velocity-Mode-Active` and `X-Velocity-Mode-Until` headers on the
+   429 response. If velocity mode is active, wait until the `X-Velocity-Mode-Until`
+   timestamp passes.
 
 #### Solutions:
 
@@ -339,7 +314,7 @@ curl https://api.gatewayz.ai/metrics
 **For Velocity Mode** (`X-Velocity-Mode-Active: true`):
 - ✅ **Wait**: Velocity mode expires after 3 minutes
 - ✅ **Reduce Load**: System is under stress, back off temporarily
-- ✅ **Check Status**: Monitor `/velocity-mode-status` endpoint
+- ✅ **Check Status**: Read the `X-Velocity-Mode-Until` response header
 
 **For Behavioral Fingerprinting** (`X-RateLimit-Reason: fingerprint_limit`):
 - ✅ **Authenticate**: Use API key instead of anonymous access
@@ -434,7 +409,7 @@ headers = {
 **Rationale**: Clients need clear signals about why they're rate limited and when to retry.
 
 ### Fix 6: Enhanced Observability
-- Added `/velocity-mode-status` endpoint
+- Added `/velocity-mode-status` endpoint (since removed; use the Prometheus gauge)
 - Added Prometheus metrics for velocity mode tracking
 - Enhanced logging with error breakdown by status code
 - Added database event tracking for velocity mode activations
@@ -509,7 +484,7 @@ for i in {1..200}; do
 done
 
 # Check if velocity mode activated
-curl https://api.gatewayz.ai/velocity-mode-status
+curl -s -H "Authorization: Bearer $METRICS_TOKEN" https://api.gatewayz.ai/metrics | grep velocity_mode_active
 ```
 
 **Test Rate Limiting**:
