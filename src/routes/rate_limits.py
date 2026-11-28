@@ -436,11 +436,25 @@ async def get_admin_rate_limit_config(
                 "timestamp": datetime.now(UTC).isoformat(),
             }
         else:
-            # Return default configuration
+            # Return default configuration, plus the admin panel's stored
+            # system config (PUT /admin/rate-limits/config) when one exists.
+            from src.routes.admin_user_actions import (
+                RATE_LIMIT_CONFIG_NOTE,
+                load_rate_limit_system_config,
+            )
+
+            try:
+                system_config, is_stored = await asyncio.to_thread(load_rate_limit_system_config)
+            except Exception as e:
+                logger.warning(f"Could not read the stored system rate-limit config: {e}")
+                system_config, is_stored = None, False
             return {
                 "status": "success",
                 "config": DEFAULT_RATE_LIMIT_CONFIG,
                 "description": "Default system rate limit configuration",
+                "system_config": system_config,
+                "system_config_stored": is_stored,
+                "system_config_note": RATE_LIMIT_CONFIG_NOTE,
                 "timestamp": datetime.now(UTC).isoformat(),
             }
 
