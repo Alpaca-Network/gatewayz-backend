@@ -465,6 +465,14 @@ curl -X POST https://api.gatewayz.ai/auth/wallet/verify \
   -d '{"wallet_address": "0xYourAddress", "message": "...", "signature": "0x..."}'
 ```
 
+## Stablecoin Top-Up
+
+An account signed up with a wallet can fund itself with USDC (Base, Ethereum)
+or USDT (Ethereum): send the token from a linked wallet to the treasury, then
+`POST /v1/credits/crypto/claim {chain, tx_hash}`. Public discovery:
+`GET /v1/credits/crypto/config`; history: `GET /v1/credits/crypto/claims`.
+Full agent flow, responses and error codes: [api/crypto-topup.md](api/crypto-topup.md).
+
 ## API Key Management
 
 ### Create API Key
