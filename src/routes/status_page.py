@@ -908,9 +908,7 @@ def _checks_summary(since: datetime) -> dict[str, Any]:
     """
     total = _count_history_rows(since)
     successful = _count_history_rows(since, status=_SUCCESS_STATUS) if total else 0
-    unmeasured = (
-        _count_history_rows(since, statuses=_UNMEASURED_CHECK_STATUSES) if total else 0
-    )
+    unmeasured = _count_history_rows(since, statuses=_UNMEASURED_CHECK_STATUSES) if total else 0
     measured = max(total - unmeasured, 0)
     successful = min(successful, measured)
     return {
