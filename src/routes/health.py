@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 from src.config.config import Config
 from src.db.client import get_db, get_initialization_status
@@ -1574,141 +1575,75 @@ def _public_vertex_diagnosis(diagnosis: dict) -> dict:
     return public
 
 
-_DB_HEALTH_PUBLIC_ERROR = "Database connection failed; see server logs for details"
+def _database_health_body(status: str, database: str) -> dict[str, Any]:
+    """Public /health/database body: same vocabulary as /health, nothing internal."""
+    return {
+        "status": status,
+        "database": database,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
 
 
-def _public_init_status(status: dict) -> dict:
-    """Initialization status without the raw last-error message (logged instead)."""
-    redacted = dict(status or {})
-    redacted.pop("error_message", None)
-    return redacted
+def _probe_database() -> None:
+    """Cheapest real round trip through the service-role client."""
+    get_db().table("users").select("id").limit(1).execute()
 
 
 @router.get("/health/database", tags=["health"])
 async def database_health():
     """
-    Check database connectivity and health with retry logic for transient failures
+    Check database connectivity with a real query (retries transient failures).
 
-    Returns database connection status and any errors.
-    This is critical for startup diagnostics in Railway.
+    Public and minimal, consistent with ``/health``:
 
-    Note: Database query is wrapped with a 10-second timeout and includes retry logic
-    to handle transient network issues and connection pool exhaustion.
+    * 200 ``{"status": "healthy", "database": "connected"}``
+    * 503 ``{"status": "unhealthy", "database": "unavailable"}`` (query failed)
+    * 503 ``{"status": "degraded", "database": "timeout"}`` (query timed out)
+
+    Exception details are logged and sent to Sentry, never returned.
     """
-    # TRANSIENT FAILURE FIX: Implement retry logic for database health checks
-    last_error = None
-    retry_count = 0
-
     for attempt in range(HEALTH_CHECK_MAX_RETRIES):
+        last_attempt = attempt == HEALTH_CHECK_MAX_RETRIES - 1
         try:
-            logger.debug(f"Database health check attempt {attempt + 1}/{HEALTH_CHECK_MAX_RETRIES}")
-
-            # Get initialization status (fast - just reads global variable)
-            init_status = get_initialization_status()
-
-            # Try a simple query to verify connection
-            # Wrap synchronous Supabase call in asyncio.to_thread with timeout
-            # to prevent blocking the event loop (Supabase SDK is synchronous)
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(lambda: get_db().table("users").limit(1).execute()),
-                    timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
-                )
-            except TimeoutError as timeout_err:
-                last_error = timeout_err
-                retry_count = attempt + 1
-
-                # Retry on timeout (transient network issue)
-                if attempt < HEALTH_CHECK_MAX_RETRIES - 1:
-                    logger.warning(
-                        f"Database health check timed out after {HEALTH_CHECK_TIMEOUT_SECONDS}s "
-                        f"(attempt {attempt + 1}/{HEALTH_CHECK_MAX_RETRIES}), retrying..."
-                    )
-                    await asyncio.sleep(HEALTH_CHECK_RETRY_DELAY)
-                    continue
-                else:
-                    logger.warning(
-                        f"Database health check timed out after {HEALTH_CHECK_MAX_RETRIES} attempts"
-                    )
-                    return {
-                        "status": "degraded",
-                        "database": "supabase",
-                        "connection": "timeout",
-                        "error": f"Database query timed out after {HEALTH_CHECK_TIMEOUT_SECONDS}s ({HEALTH_CHECK_MAX_RETRIES} attempts)",
-                        "initialization": _public_init_status(init_status),
-                        "retry_count": retry_count,
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    }
-
-            # Success!
-            if retry_count > 0:
-                logger.info(f"Database connection verified after {retry_count + 1} attempts")
-            else:
-                logger.info("Database connection verified")
-
-            return {
-                "status": "healthy",
-                "database": "supabase",
-                "connection": "verified",
-                "initialization": _public_init_status(init_status),
-                "retry_count": retry_count,
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-
-        except Exception as e:
-            last_error = e
-            retry_count = attempt + 1
-
-            # Determine if error is transient (retryable)
-            is_transient = _is_transient_error(e)
-
-            if is_transient and attempt < HEALTH_CHECK_MAX_RETRIES - 1:
+            await asyncio.wait_for(
+                asyncio.to_thread(_probe_database), timeout=HEALTH_CHECK_TIMEOUT_SECONDS
+            )
+            if attempt:
+                logger.info(f"Database connection verified after {attempt + 1} attempts")
+            return _database_health_body("healthy", "connected")
+        except TimeoutError:
+            if not last_attempt:
                 logger.warning(
-                    f"Transient database error (attempt {attempt + 1}/{HEALTH_CHECK_MAX_RETRIES}): "
-                    f"{type(e).__name__}: {str(e)[:100]}, retrying..."
+                    f"Database health check timed out after {HEALTH_CHECK_TIMEOUT_SECONDS}s "
+                    f"(attempt {attempt + 1}/{HEALTH_CHECK_MAX_RETRIES}), retrying..."
                 )
                 await asyncio.sleep(HEALTH_CHECK_RETRY_DELAY)
                 continue
-
-            # Non-transient error or max retries reached
+            logger.warning(
+                f"Database health check timed out after {HEALTH_CHECK_MAX_RETRIES} attempts"
+            )
+            return JSONResponse(
+                status_code=503, content=_database_health_body("degraded", "timeout")
+            )
+        except Exception as e:
+            if _is_transient_error(e) and not last_attempt:
+                logger.warning(
+                    f"Transient database error (attempt {attempt + 1}/{HEALTH_CHECK_MAX_RETRIES}): "
+                    f"{type(e).__name__}, retrying..."
+                )
+                await asyncio.sleep(HEALTH_CHECK_RETRY_DELAY)
+                continue
             logger.error(
-                f"Database connection failed after {retry_count} attempts: "
-                f"{type(e).__name__}: {str(e)}"
+                f"Database health check failed after {attempt + 1} attempts: "
+                f"{type(e).__name__}: {e}"
+            )
+            capture_error(e, context_type="health_check", context_data={"check": "database"})
+            return JSONResponse(
+                status_code=503, content=_database_health_body("unhealthy", "unavailable")
             )
 
-            # Capture to Sentry only on final failure
-            try:
-                import sentry_sdk
-
-                sentry_sdk.capture_exception(e)
-            except (ImportError, Exception):
-                pass
-
-            return {
-                "status": "unhealthy",
-                "database": "supabase",
-                "connection": "failed",
-                # Raw exception text can carry hostnames, keys or SQL; it is
-                # logged above and sent to Sentry, never returned.
-                "error": _DB_HEALTH_PUBLIC_ERROR,
-                "error_type": type(last_error).__name__,
-                "initialization": _public_init_status(get_initialization_status()),
-                "retry_count": retry_count,
-                "is_transient": is_transient,
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-
-    # Should never reach here, but handle it gracefully
-    return {
-        "status": "unhealthy",
-        "database": "supabase",
-        "connection": "failed",
-        "error": _DB_HEALTH_PUBLIC_ERROR,
-        "error_type": type(last_error).__name__ if last_error else "Unknown",
-        "initialization": _public_init_status(get_initialization_status()),
-        "retry_count": retry_count,
-        "timestamp": datetime.now(UTC).isoformat(),
-    }
+    # Unreachable (the loop always returns), kept for type checkers.
+    return JSONResponse(status_code=503, content=_database_health_body("unhealthy", "unavailable"))
 
 
 @router.get("/health/providers/import-status", tags=["health", "admin"])

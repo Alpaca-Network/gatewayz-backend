@@ -1492,6 +1492,9 @@ async def clear_all_caches(
 # ============================================================================
 
 
+_PUBLIC_GATEWAY_ERROR = "Health check failed"
+
+
 @router.get("/health/gateways", tags=["health"])
 async def check_all_gateways():
     """
@@ -1594,7 +1597,9 @@ async def check_all_gateways():
                 "latency_ms": latency_ms if latency_ms else None,
                 "available": gateway_info.get("available", final_status == "healthy"),
                 "last_check": gateway_info.get("last_check", datetime.now(UTC).isoformat()),
-                "error": gateway_info.get("error", None),
+                # Public endpoint: never pass upstream error text through (it can
+                # echo provider responses). Details live in the admin dashboard.
+                "error": _PUBLIC_GATEWAY_ERROR if gateway_info.get("error") else None,
             }
 
         # Calculate overall health
@@ -1641,26 +1646,35 @@ async def check_all_gateways():
             "metadata": {
                 "cache_age_seconds": None,
                 "data_source": "error-fallback",
-                "error": str(e),
+                "error": "Gateway health data unavailable",
             },
         }
 
 
-@router.get("/health/gateways/dashboard", response_class=HTMLResponse, tags=["health"])
+@router.get(
+    "/health/gateways/dashboard",
+    response_class=HTMLResponse,
+    tags=["health", "admin"],
+    include_in_schema=False,
+)
 async def gateway_health_dashboard(
     auto_fix: bool = Query(
         False,
         description="Attempt to auto-fix failing gateways using the CLI logic before rendering the dashboard.",
-    )
+    ),
+    admin_user: dict = Depends(require_admin),
 ):
-    """Render an HTML dashboard view of the comprehensive gateway health check."""
+    """Render an HTML dashboard view of the comprehensive gateway health check.
+
+    Admin only: the payload carries upstream provider responses and config state.
+    """
 
     results, log_output = await _run_gateway_check(auto_fix=auto_fix)
     html = _render_gateway_dashboard(results, log_output, auto_fix)
     return HTMLResponse(content=html)
 
 
-@router.get("/health/gateways/dashboard/data", tags=["health"])
+@router.get("/health/gateways/dashboard/data", tags=["health", "admin"], include_in_schema=False)
 async def gateway_health_dashboard_data(
     auto_fix: bool = Query(
         False,
@@ -1669,8 +1683,12 @@ async def gateway_health_dashboard_data(
     include_logs: bool = Query(
         False, description="Include captured stdout logs from the CLI run in the response."
     ),
+    admin_user: dict = Depends(require_admin),
 ):
-    """Expose the dashboard data as JSON for programmatic consumption."""
+    """Expose the dashboard data as JSON for programmatic consumption.
+
+    Admin only: the payload carries upstream provider responses and config state.
+    """
 
     results, log_output = await _run_gateway_check(auto_fix=auto_fix)
 
@@ -1778,9 +1796,7 @@ async def check_single_gateway(gateway: str):
         raise
     except Exception as e:
         logger.error(f"Failed to check gateway {gateway}: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to check gateway health: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to check gateway health") from e
 
 
 _last_invalidation_time: float = 0.0

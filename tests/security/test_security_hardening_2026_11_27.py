@@ -165,19 +165,18 @@ def test_database_health_hides_raw_exception_text():
     secret_detail = "connect to " + "db.internal" + ":5432 password=" + "hunter" + "2"
     db = MagicMock()
     db.table.side_effect = ValueError(secret_detail)
-    init_status = {"initialized": False, "has_error": True, "error_message": secret_detail}
 
     with (
         patch.object(health, "get_db", return_value=db),
-        patch.object(health, "get_initialization_status", return_value=init_status),
         patch.object(health, "_is_transient_error", return_value=False),
     ):
-        body = asyncio.run(health.database_health())
+        response = asyncio.run(health.database_health())
 
-    assert body["status"] == "unhealthy"
-    assert secret_detail not in repr(body)
-    assert "error_message" not in body["initialization"]
-    assert body["error_type"] == "ValueError"
+    assert response.status_code == 503
+    body = response.body.decode()
+    assert '"status":"unhealthy"' in body
+    assert secret_detail not in body
+    assert "ValueError" not in body
 
 
 # ---------------------------------------------------------------------------
