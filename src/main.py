@@ -88,6 +88,9 @@ def create_app() -> FastAPI:
         description="Gateway for AI model access powered by Gatewayz",
         version="2.0.3",  # Multi-sort strategy for 1204 HuggingFace models + auto :hf-inference suffix
         lifespan=lifespan,
+        # /docs and /redoc are served by src.utils.api_docs with pinned, SRI-checked assets.
+        docs_url=None,
+        redoc_url=None,
     )
 
     # Create v1 router for OpenAI-compatible endpoints.
@@ -290,6 +293,15 @@ def create_app() -> FastAPI:
 
     app.add_middleware(OpenAIPathAliasMiddleware)
     logger.info("  🔀 [0] OpenAI root-path alias middleware enabled")
+
+    # [-1] Security headers — outermost, so every response gets HSTS, nosniff,
+    #      X-Frame-Options and frame-ancestors, including responses produced by
+    #      the layers above (rate-limit 429s, CORS pre-flight, timeouts). Pure
+    #      ASGI and headers-only, so streaming bodies are untouched.
+    from src.middleware.security_headers_middleware import SecurityHeadersMiddleware
+
+    app.add_middleware(SecurityHeadersMiddleware)
+    logger.info("  🔐 [-1] Security headers middleware enabled (HSTS, nosniff, XFO)")
 
     # Security
     HTTPBearer()
@@ -741,6 +753,10 @@ def create_app() -> FastAPI:
     from src.utils.public_openapi import install_public_openapi
 
     install_public_openapi(app)
+
+    from src.utils.api_docs import install_api_docs
+
+    install_api_docs(app)
 
     # ==================== Exception Handlers ====================
 
