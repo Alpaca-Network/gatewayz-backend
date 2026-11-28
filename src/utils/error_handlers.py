@@ -463,3 +463,138 @@ def raise_detailed_error(error_response: ErrorResponse) -> None:
         detail=response_dict,
         headers=headers,
     )
+
+
+# ============================================================================
+# Request validation (422) and framework-level errors (unknown route 404, 405)
+#
+# FastAPI's defaults answer these with {"detail": ...}, a different shape from
+# every other error the API returns. These handlers use the same envelope as
+# the rest of the API and as OpenAI: {"error": {"message", "type", "code", ...}}
+# with lowercase string codes, so one error parser works everywhere. Status
+# codes are unchanged (422 stays 422, 404 stays 404).
+# ============================================================================
+
+API_REFERENCE_URL = "https://docs.gatewayz.ai/endpoints"
+ERRORS_REFERENCE_URL = "https://docs.gatewayz.ai/errors"
+
+# Body/query/path prefixes FastAPI puts at the front of a validation `loc`.
+_LOC_SOURCES = frozenset({"body", "query", "path", "header", "cookie"})
+
+
+def _error_envelope(
+    *,
+    status_code: int,
+    message: str,
+    code: str,
+    error_type: str = "invalid_request_error",
+    param: str | None = None,
+    request_id: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    error: dict[str, Any] = {
+        "message": message,
+        "type": error_type,
+        "code": code,
+        "param": param,
+        "status": status_code,
+    }
+    if request_id:
+        error["request_id"] = request_id
+    error.update({k: v for k, v in extra.items() if v is not None})
+    return {"error": error}
+
+
+def _validation_param(loc: tuple | list) -> str | None:
+    parts = [str(p) for p in loc if not (isinstance(p, str) and p in _LOC_SOURCES)]
+    return ".".join(parts) or None
+
+
+def _public_validation_errors(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """loc/msg/type only: never echo `input` or `ctx`, which can carry the
+    caller's own values (prompts, keys) back into logs and proxies."""
+    public = []
+    for err in errors[:20]:
+        public.append(
+            {
+                "loc": [p for p in err.get("loc", ()) if isinstance(p, str | int)],
+                "msg": str(err.get("msg", ""))[:300],
+                "type": str(err.get("type", "")),
+            }
+        )
+    return public
+
+
+async def request_validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """422 for a body/query/path that fails validation, in the API's error envelope."""
+    raw_errors = list(getattr(exc, "errors", lambda: [])())
+    errors = _public_validation_errors(raw_errors)
+    invalid_json = any(e["type"] == "json_invalid" for e in errors)
+    first = errors[0] if errors else {}
+    param = None if invalid_json else _validation_param(first.get("loc", ()))
+
+    if invalid_json:
+        message = "The request body is not valid JSON."
+        code = "invalid_json"
+    elif first:
+        where = f"'{param}'" if param else "request"
+        message = f"Invalid {where}: {first.get('msg', 'invalid value')}"
+        if len(errors) > 1:
+            message += f" (and {len(errors) - 1} more)"
+        code = "invalid_request"
+    else:
+        message = "The request is invalid."
+        code = "invalid_request"
+
+    return JSONResponse(
+        status_code=422,
+        content=_error_envelope(
+            status_code=422,
+            message=message,
+            code=code,
+            param=param,
+            request_id=getattr(request.state, "request_id", None),
+            errors=errors or None,
+            docs_url=ERRORS_REFERENCE_URL,
+        ),
+    )
+
+
+async def framework_http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Starlette-level HTTP errors (no route matched, wrong method, ...).
+
+    Route code raises fastapi.HTTPException, which detailed_http_exception_handler
+    handles; this one only sees errors raised by the framework itself.
+    """
+    status_code = int(getattr(exc, "status_code", 500))
+    headers = dict(getattr(exc, "headers", None) or {})
+    request_id = getattr(request.state, "request_id", None)
+    path = request.url.path[:200]
+    endpoint = f"{request.method} {path}"
+
+    if status_code == 404:
+        message = f"Unknown endpoint: {endpoint}. See {API_REFERENCE_URL} for the API reference."
+        code = "not_found"
+    elif status_code == 405:
+        message = f"Method {request.method} is not allowed on {path}."
+        code = "method_not_allowed"
+    else:
+        try:
+            phrase = http.HTTPStatus(status_code).phrase
+        except ValueError:
+            phrase = "Error"
+        detail = getattr(exc, "detail", None)
+        message = detail if isinstance(detail, str) and detail else phrase
+        code = re.sub(r"[^a-z0-9]+", "_", phrase.lower()).strip("_") or "error"
+
+    return JSONResponse(
+        status_code=status_code,
+        content=_error_envelope(
+            status_code=status_code,
+            message=message,
+            code=code,
+            error_type="invalid_request_error" if status_code < 500 else "api_error",
+            request_id=request_id,
+        ),
+        headers=headers or None,
+    )

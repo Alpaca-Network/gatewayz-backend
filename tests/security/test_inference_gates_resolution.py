@@ -230,3 +230,36 @@ class TestUnresolvedQualifiedIdIsNotAnOperatorPage:
 
         assert exc.value.status_code == 503
         assert exc.value.detail["error"]["code"] == "pricing_not_configured"
+
+
+class TestUnknownQualifiedIdIsModelNotFound:
+    """`foo/not-a-model` used to come back 400 `model_not_priced` ("no pricing
+    configured"), which reads as "this model exists". With a populated catalog
+    index an unresolved id is `model_not_found`, whatever its namespace."""
+
+    async def test_unknown_qualified_id_is_model_not_found(self, monkeypatch):
+        _stub(monkeypatch, ModelResolution(None, "unresolved"), priced=set())
+        with pytest.raises(HTTPException) as exc:
+            await inference_gates.enforce_model_pricing_gate("foo/not-a-model")
+        assert exc.value.status_code == 400
+        assert exc.value.detail["error"]["code"] == "model_not_found"
+        assert "foo/not-a-model" in exc.value.detail["error"]["message"]
+
+    async def test_catalogued_unpriced_model_keeps_model_not_priced(self, monkeypatch):
+        _stub(monkeypatch, ModelResolution("some-vendor/tiny-7b", "exact"), priced=set())
+        with pytest.raises(HTTPException) as exc:
+            await inference_gates.enforce_model_pricing_gate("some-vendor/tiny-7b")
+        assert exc.value.detail["error"]["code"] == "model_not_priced"
+
+    async def test_cold_index_keeps_pre_resolution_treatment(self, monkeypatch):
+        # Empty index: we can't tell "unknown" from "catalog not loaded", so we
+        # must not claim the model doesn't exist.
+        _stub(monkeypatch, ModelResolution(None, "unresolved"), priced=set(), index_empty=True)
+        with pytest.raises(HTTPException) as exc:
+            await inference_gates.enforce_model_pricing_gate("foo/not-a-model")
+        assert exc.value.detail["error"]["code"] == "model_not_priced"
+
+    async def test_priced_qualified_id_outside_index_is_still_admitted(self, monkeypatch):
+        _stub(monkeypatch, ModelResolution(None, "unresolved"), {"provider/paid-model"})
+        admitted = await inference_gates.enforce_model_pricing_gate("provider/paid-model")
+        assert admitted == "provider/paid-model"

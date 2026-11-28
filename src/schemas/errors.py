@@ -152,7 +152,7 @@ class ErrorDetail(BaseModel):
         examples=[
             [
                 "Check available models at /v1/models",
-                "Visit https://docs.gatewayz.ai/models for the complete model list",
+                "Visit https://beta.gatewayz.ai/models for the complete model list",
             ]
         ],
     )
@@ -162,13 +162,13 @@ class ErrorDetail(BaseModel):
     docs_url: str | None = Field(
         None,
         description="Link to relevant documentation",
-        examples=["https://docs.gatewayz.ai/errors/model-not-found"],
+        examples=["https://docs.gatewayz.ai/errors"],
     )
 
     support_url: str | None = Field(
         None,
         description="Link to support or contact page",
-        examples=["https://gatewayz.ai/support"],
+        examples=["https://www.gatewayz.ai/contact"],
     )
 
     class Config:
@@ -184,14 +184,14 @@ class ErrorDetail(BaseModel):
                 "suggestions": [
                     "Check available models at /v1/models",
                     "Try using 'gpt-4' or 'gpt-3.5-turbo' instead",
-                    "Visit https://docs.gatewayz.ai/models for model list",
+                    "Visit https://beta.gatewayz.ai/models for model list",
                 ],
                 "context": {
                     "requested_model": "gpt-5-ultra",
                     "suggested_models": ["gpt-4", "gpt-4-turbo", "gpt-3.5-turbo"],
                     "provider": "openrouter",
                 },
-                "docs_url": "https://docs.gatewayz.ai/errors/model-not-found",
+                "docs_url": "https://docs.gatewayz.ai/errors",
             }
         }
 
@@ -217,12 +217,12 @@ class ErrorResponse(BaseModel):
                     "request_id": "req_xyz789",
                     "timestamp": "2025-01-21T12:00:00Z",
                     "suggestions": [
-                        "Add credits at https://gatewayz.ai/billing",
+                        "Add credits at https://beta.gatewayz.ai/settings/credits",
                         "Consider upgrading to a subscription plan for better rates",
                     ],
                     "context": {},
-                    "docs_url": "https://docs.gatewayz.ai/errors/insufficient-credits",
-                    "support_url": "https://gatewayz.ai/support",
+                    "docs_url": "https://docs.gatewayz.ai/errors",
+                    "support_url": "https://www.gatewayz.ai/contact",
                 }
             }
         }

@@ -20,6 +20,23 @@ from src.services.model_resolution import index_is_empty, resolve_catalog_model_
 logger = logging.getLogger(__name__)
 
 
+def _model_not_found(model_id: str) -> HTTPException:
+    """400 model_not_found: the id is not in the catalog (the caller's mistake)."""
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": {
+                "message": (
+                    f"Model '{model_id}' does not exist. "
+                    f"See GET /v1/models for available model ids."
+                ),
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+            }
+        },
+    )
+
+
 async def enforce_model_pricing_gate(
     model_id: str,
     request_id: str | None = None,
@@ -36,6 +53,8 @@ async def enforce_model_pricing_gate(
         400 model_not_found  — no catalog model matches (the caller's mistake).
         400 model_ambiguous  — several match a bare name; we refuse to guess.
         400 model_not_priced — resolved, in catalog, deliberately unpriced.
+            An unresolved id (qualified or not) gets model_not_found instead
+            whenever the catalog index is populated.
         503 pricing_not_configured — resolved FROM THE CATALOG, high-value,
             pricing MISSING. Ours to fix, and the only branch that should
             page anyone. An id the catalog never knew gets model_not_found
@@ -91,19 +110,7 @@ async def enforce_model_pricing_gate(
                 model_id,
                 api_key_mask,
             )
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": {
-                        "message": (
-                            f"Model '{model_id}' does not exist. "
-                            f"See GET /v1/models for available model ids."
-                        ),
-                        "type": "invalid_request_error",
-                        "code": "model_not_found",
-                    }
-                },
-            )
+            raise _model_not_found(model_id)
         resolved_from_catalog = False
     else:
         resolved = resolution.canonical_id
@@ -140,19 +147,7 @@ async def enforce_model_pricing_gate(
         # production 2026-09-09: `anthropic/claude-sonnet-4-5` -> 503 while the
         # identical bare `claude-sonnet-4-5` -> 400.
         if not resolved_from_catalog and not await asyncio.to_thread(index_is_empty):
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": {
-                        "message": (
-                            f"Model '{model_id}' does not exist. "
-                            f"See GET /v1/models for available model ids."
-                        ),
-                        "type": "invalid_request_error",
-                        "code": "model_not_found",
-                    }
-                },
-            )
+            raise _model_not_found(model_id)
         raise HTTPException(
             status_code=503,
             detail={
@@ -165,6 +160,17 @@ async def enforce_model_pricing_gate(
         )
 
     if not has_pricing:
+        # An id the populated catalog index never knew is a caller typo, not a
+        # catalog model we chose not to price: answer model_not_found, as the
+        # docs promise. model_not_priced stays for ids the catalog does list.
+        if not resolved_from_catalog and not await asyncio.to_thread(index_is_empty):
+            logger.info(
+                "Rejected unknown qualified model (request_id=%s, model=%s, key=%s)",
+                request_id,
+                model_id,
+                api_key_mask,
+            )
+            raise _model_not_found(model_id)
         logger.warning(
             "Rejected unpriced model request (request_id=%s, model=%s, " "resolved=%s, key=%s)",
             request_id,

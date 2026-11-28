@@ -2603,6 +2603,59 @@ async def compare_model_gateways_api(
     )
 
 
+def _model_not_found_response(model_id: str) -> HTTPException:
+    """404 model_not_found echoing the id the caller actually asked for."""
+    return HTTPException(
+        status_code=404,
+        detail={
+            "error": {
+                "message": (
+                    f"Model '{model_id}' does not exist. "
+                    "See GET /v1/models for available model ids."
+                ),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found",
+            }
+        },
+    )
+
+
+async def _find_catalog_model(model_id: str) -> dict[str, Any] | None:
+    """The entry GET /v1/models lists for ``model_id`` (OpenAI ``model`` object), or None.
+
+    Matches the id case-insensitively, then through the catalog resolver
+    (aliases, unique bare names), so every id GET /v1/models returns can be
+    retrieved, including ids with slashes.
+    """
+    catalog = await get_models(
+        provider=None,
+        is_private=None,
+        limit=DEFAULT_MODELS_LIST_LIMIT,
+        offset=0,
+        gateway="all",
+        unique_models=False,
+        tier=SERVING_TIER_ALL,
+    )
+    if isinstance(catalog, Response):
+        catalog = json.loads(catalog.body)
+    entries = catalog.get("data", []) if isinstance(catalog, dict) else []
+    by_id = {str(m.get("id")).lower(): m for m in entries if isinstance(m, dict) and m.get("id")}
+    wanted = (model_id or "").strip().lower()
+    if wanted in by_id:
+        return by_id[wanted]
+    try:
+        from src.services.model_resolution import resolve_catalog_model_id
+
+        resolution = await asyncio.to_thread(resolve_catalog_model_id, model_id)
+    except Exception as e:  # noqa: BLE001 - resolver is best-effort here
+        logger.debug("Model resolution failed for %s: %s", sanitize_for_logging(model_id), e)
+        return None
+    if resolution.canonical_id:
+        return by_id.get(resolution.canonical_id.lower())
+    return None
+
+
 @router.get("/models/{provider_name}/{model_name:path}", tags=["models"])
 async def get_specific_model_api(
     provider_name: str,
@@ -2612,11 +2665,27 @@ async def get_specific_model_api(
         description=DESC_GATEWAY_AUTO_DETECT,
     ),
 ):
-    return await get_specific_model(
-        provider_name=provider_name,
-        model_name=model_name,
-        gateway=gateway,
-    )
+    """Retrieve one model (OpenAI ``GET /v1/models/{model}``) by a slash id.
+
+    Returns the same object GET /v1/models lists for that id. Ids only a
+    single gateway's catalog knows still fall back to the gateway lookup; an
+    id nobody knows is a 404 ``model_not_found`` naming that id.
+    """
+    model_id = f"{provider_name}/{model_name}"
+    if not gateway:
+        model = await _find_catalog_model(model_id)
+        if model is not None:
+            return model
+    try:
+        return await get_specific_model(
+            provider_name=provider_name,
+            model_name=model_name,
+            gateway=gateway,
+        )
+    except HTTPException as e:
+        if e.status_code == 404:
+            raise _model_not_found_response(model_id) from e
+        raise
 
 
 @router.get("/models/{provider_name}/{model_name:path}", tags=["models"])
@@ -2860,12 +2929,24 @@ async def get_developer_models_api(
     offset: int | None = Query(0, description=DESC_OFFSET_FOR_PAGINATION),
     gateway: str | None = Query("all", description="Gateway: 'openrouter' or 'all'"),
 ):
-    return await get_developer_models(
+    """Retrieve one model by a bare id (``GET /v1/models/grok-4``).
+
+    A bare id GET /v1/models lists returns that model object. Otherwise, a
+    developer name with models (``/v1/models/anthropic``) keeps returning that
+    developer's listing; anything else is a 404 ``model_not_found``.
+    """
+    model = await _find_catalog_model(developer_name)
+    if model is not None:
+        return model
+    listing = await get_developer_models(
         developer_name=developer_name,
         limit=limit,
         offset=offset,
         gateway=gateway,
     )
+    if isinstance(listing, dict) and listing.get("developer") and listing.get("total"):
+        return listing
+    raise _model_not_found_response(developer_name)
 
 
 # Helper functions for model comparison

@@ -756,6 +756,19 @@ def create_app() -> FastAPI:
 
         return await detailed_http_exception_handler(request, exc)
 
+    # Request validation (422) and framework errors (unknown route 404, 405)
+    # use the same {"error": {...}} envelope as every other error.
+    from fastapi.exceptions import RequestValidationError
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from src.utils.error_handlers import (
+        framework_http_exception_handler,
+        request_validation_exception_handler,
+    )
+
+    app.add_exception_handler(RequestValidationError, request_validation_exception_handler)
+    app.add_exception_handler(StarletteHTTPException, framework_http_exception_handler)
+
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
         """

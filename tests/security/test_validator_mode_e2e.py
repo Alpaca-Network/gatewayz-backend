@@ -223,9 +223,9 @@ class TestUnknownModelIsA400NeverARoute:
         "model,code",
         [
             ("gpt-9-imaginary", "model_not_found"),
-            # Fully-qualified ids keep the gate's pre-resolution treatment: no
-            # catalog price -> 400 model_not_priced. Still a 400, still unrouted.
-            ("google/gemini-1.5-pro", "model_not_priced"),
+            # A fully-qualified id the populated catalog doesn't know is also
+            # model_not_found (not model_not_priced). Still a 400, still unrouted.
+            ("google/gemini-1.5-pro", "model_not_found"),
         ],
     )
     @pytest.mark.parametrize("purpose", ["validator", None])
