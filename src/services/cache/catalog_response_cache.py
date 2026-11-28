@@ -114,6 +114,10 @@ def get_catalog_cache_key(gateway: str | None, params: dict) -> str:
         # ?tier= changes the body, so it must change the key.
         "tier": params.get("tier") or "all",
     }
+    # The per-developer listing (/v1/models/{developer}) must not share the
+    # full catalog's key. Only added when set, so every other key is unchanged.
+    if params.get("developer"):
+        cache_data["developer"] = str(params["developer"]).lower()
 
     # Hash parameters to keep keys short while maintaining uniqueness
     param_hash = hashlib.sha256(json.dumps(cache_data, sort_keys=True).encode()).hexdigest()

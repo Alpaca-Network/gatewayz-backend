@@ -735,17 +735,17 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ErrorCode.MODEL_NOT_FOUND: [
         "Check the list of available models at /v1/models",
         "Verify the model ID is spelled correctly",
-        "Visit https://docs.gatewayz.ai/models for the complete model catalog",
+        "Visit https://beta.gatewayz.ai/models for the complete model catalog",
     ],
     ErrorCode.MODEL_UNAVAILABLE: [
         "Try again in a few minutes",
         "Use an alternative model from the same provider",
-        "Check https://status.gatewayz.ai for provider status updates",
+        "Check https://www.gatewayz.ai/status for provider status updates",
     ],
     ErrorCode.MODEL_DEPRECATED: [
         "Check the model catalog for recommended alternatives",
         "Update your code to use a newer model version",
-        "Visit https://docs.gatewayz.ai/models/deprecated for migration guides",
+        "List current model ids with GET https://api.gatewayz.ai/v1/models",
     ],
     ErrorCode.INVALID_MODEL_FORMAT: [
         "Use the format 'provider/model-name' (e.g., 'openrouter/gpt-4')",
@@ -766,22 +766,22 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ErrorCode.MISSING_REQUIRED_FIELD: [
         "Check the API documentation for required fields",
         "Ensure all required parameters are included in your request",
-        "Visit https://docs.gatewayz.ai/api for endpoint specifications",
+        "Visit https://docs.gatewayz.ai/endpoints for endpoint specifications",
     ],
     ErrorCode.INVALID_PARAMETER_TYPE: [
         "Check the expected type for this parameter in the API docs",
         "Ensure numeric values are not quoted as strings",
-        "Visit https://docs.gatewayz.ai/api for parameter type specifications",
+        "Visit https://docs.gatewayz.ai/endpoints for parameter type specifications",
     ],
     ErrorCode.PARAMETER_OUT_OF_RANGE: [
         "Check the valid range for this parameter in the API documentation",
         "Adjust the parameter value to be within the allowed range",
-        "Visit https://docs.gatewayz.ai/api for parameter limits",
+        "Visit https://docs.gatewayz.ai/endpoints for parameter limits",
     ],
     ErrorCode.INVALID_MESSAGE_FORMAT: [
         "Ensure each message has 'role' and 'content' fields",
         "Check the API docs for the correct message format",
-        "Visit https://docs.gatewayz.ai/api/messages for examples",
+        "Visit https://docs.gatewayz.ai/endpoints for examples",
     ],
     ErrorCode.EMPTY_MESSAGES_ARRAY: [
         "Include at least one message in the messages array",
@@ -832,7 +832,7 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ],
     # Authentication errors
     ErrorCode.INVALID_API_KEY: [
-        "Verify your API key in your dashboard at https://gatewayz.ai/dashboard",
+        "Verify your API key in your dashboard at https://beta.gatewayz.ai/settings/keys",
         "Ensure you're using the correct API key for the environment (test vs live)",
         "Generate a new API key if needed",
     ],
@@ -847,7 +847,7 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ErrorCode.API_KEY_MISSING: [
         "Add 'Authorization: Bearer YOUR_API_KEY' to your request headers",
         "Check that your API key is being sent correctly",
-        "Visit https://docs.gatewayz.ai/authentication for examples",
+        "Visit https://docs.gatewayz.ai/api-keys for examples",
     ],
     ErrorCode.API_KEY_MALFORMED: [
         "Ensure your API key starts with 'gw_live_' or 'gw_test_'",
@@ -869,11 +869,11 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
         "Ensure you're making requests from an allowed domain",
     ],
     ErrorCode.TRIAL_EXPIRED: [
-        "Upgrade to a paid plan at https://gatewayz.ai/pricing",
+        "Upgrade to a paid plan at https://www.gatewayz.ai/pricing",
         "Add credits to your account to continue using the API",
     ],
     ErrorCode.PLAN_LIMIT_REACHED: [
-        "Upgrade your plan at https://gatewayz.ai/pricing for higher limits",
+        "Upgrade your plan at https://www.gatewayz.ai/pricing for higher limits",
         "Wait for your usage quota to reset",
         "Contact support to discuss custom limits",
     ],
@@ -888,11 +888,11 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ],
     ErrorCode.FEATURE_NOT_AVAILABLE: [
         "Upgrade your plan to access this feature",
-        "Visit https://gatewayz.ai/pricing to see plan features",
+        "Visit https://www.gatewayz.ai/pricing to see plan features",
     ],
     # Payment & credit errors
     ErrorCode.INSUFFICIENT_CREDITS: [
-        "Add credits at https://gatewayz.ai/billing",
+        "Add credits at https://beta.gatewayz.ai/settings/credits",
         "Enable auto-recharge to prevent interruptions",
         "Consider upgrading to a subscription plan for better rates",
     ],
@@ -901,7 +901,7 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
         "Set up auto-recharge to maintain a minimum balance",
     ],
     ErrorCode.PAYMENT_METHOD_REQUIRED: [
-        "Add a payment method at https://gatewayz.ai/billing",
+        "Add a payment method at https://beta.gatewayz.ai/settings/credits",
         "Verify your payment method is valid and active",
     ],
     ErrorCode.PAYMENT_FAILED: [
@@ -911,12 +911,12 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
         "Contact your bank if the issue persists",
     ],
     ErrorCode.INVOICE_OVERDUE: [
-        "Pay outstanding invoices at https://gatewayz.ai/billing",
+        "Pay outstanding invoices at https://beta.gatewayz.ai/settings/credits",
         "Contact support if you need payment assistance",
     ],
     ErrorCode.BILLING_ERROR: [
         "Try your request again",
-        "Contact support at https://gatewayz.ai/support for assistance",
+        "Contact support at https://www.gatewayz.ai/contact for assistance",
     ],
     # Rate limiting errors
     ErrorCode.RATE_LIMIT_EXCEEDED: [
@@ -951,7 +951,7 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ErrorCode.PROVIDER_ERROR: [
         "Try your request again",
         "Try a different model from an alternative provider",
-        "Check https://status.gatewayz.ai for provider status",
+        "Check https://www.gatewayz.ai/status for provider status",
     ],
     ErrorCode.PROVIDER_TIMEOUT: [
         "Retry your request",
@@ -961,7 +961,7 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ErrorCode.PROVIDER_UNAVAILABLE: [
         "Wait a few minutes and try again",
         "Use a model from a different provider",
-        "Check https://status.gatewayz.ai for updates",
+        "Check https://www.gatewayz.ai/status for updates",
     ],
     ErrorCode.PROVIDER_RATE_LIMITED: [
         "Wait a few moments and retry",
@@ -978,14 +978,14 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ],
     ErrorCode.ALL_PROVIDERS_FAILED: [
         "Wait a few minutes and try again",
-        "Check https://status.gatewayz.ai for provider status",
+        "Check https://www.gatewayz.ai/status for provider status",
         "Contact support if the issue persists",
     ],
     # Service errors
     ErrorCode.INTERNAL_ERROR: [
         "Try your request again",
         "Contact support if the error persists",
-        "Check https://status.gatewayz.ai for service status",
+        "Check https://www.gatewayz.ai/status for service status",
     ],
     ErrorCode.DATABASE_ERROR: [
         "Retry your request",
@@ -993,10 +993,10 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ],
     ErrorCode.SERVICE_UNAVAILABLE: [
         "Wait a few minutes and try again",
-        "Check https://status.gatewayz.ai for status updates",
+        "Check https://www.gatewayz.ai/status for status updates",
     ],
     ErrorCode.MAINTENANCE_MODE: [
-        "Check https://status.gatewayz.ai for maintenance schedule",
+        "Check https://www.gatewayz.ai/status for maintenance schedule",
         "Try again after the maintenance window",
     ],
     ErrorCode.CONFIGURATION_ERROR: [
@@ -1015,7 +1015,7 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
     ErrorCode.ENDPOINT_NOT_FOUND: [
         "Check the API documentation for the correct endpoint",
         "Verify the HTTP method (GET, POST, etc.) is correct",
-        "Visit https://docs.gatewayz.ai/api for endpoint reference",
+        "Visit https://docs.gatewayz.ai/endpoints for endpoint reference",
     ],
     ErrorCode.USER_NOT_FOUND: [
         "Verify the user ID or email is correct",
@@ -1030,11 +1030,11 @@ ERROR_SUGGESTIONS: dict[ErrorCode, list[str]] = {
 
 # Documentation URLs for each error type
 ERROR_DOCS_URLS: dict[ErrorCode, str] = {
-    ErrorCode.MODEL_NOT_FOUND: "https://docs.gatewayz.ai/errors/model-not-found",
-    ErrorCode.INSUFFICIENT_CREDITS: "https://docs.gatewayz.ai/errors/insufficient-credits",
-    ErrorCode.RATE_LIMIT_EXCEEDED: "https://docs.gatewayz.ai/errors/rate-limits",
-    ErrorCode.INVALID_API_KEY: "https://docs.gatewayz.ai/authentication",
-    ErrorCode.CONTEXT_LENGTH_EXCEEDED: "https://docs.gatewayz.ai/errors/context-length",
+    ErrorCode.MODEL_NOT_FOUND: "https://docs.gatewayz.ai/errors",
+    ErrorCode.INSUFFICIENT_CREDITS: "https://docs.gatewayz.ai/errors",
+    ErrorCode.RATE_LIMIT_EXCEEDED: "https://docs.gatewayz.ai/errors",
+    ErrorCode.INVALID_API_KEY: "https://docs.gatewayz.ai/api-keys",
+    ErrorCode.CONTEXT_LENGTH_EXCEEDED: "https://docs.gatewayz.ai/errors",
     # Add more as needed
 }
 
@@ -2201,7 +2201,7 @@ class DetailedErrorFactory:
             suggestions=get_suggestions(code),
             context=context,
             docs_url=get_docs_url(code),
-            support_url="https://gatewayz.ai/support",
+            support_url="https://www.gatewayz.ai/contact",
         )
 
         return ErrorResponse(error=error)
@@ -2247,7 +2247,7 @@ class DetailedErrorFactory:
             "Add more credits to your account",
             "Reduce max_tokens to lower the maximum possible cost",
             "Use a less expensive model",
-            "Visit https://gatewayz.ai/pricing to add credits",
+            "Add credits at https://beta.gatewayz.ai/settings/credits",
         ]
 
         # SECURITY: Do not include exact credit amounts in the response context
@@ -2272,8 +2272,8 @@ class DetailedErrorFactory:
             timestamp=datetime.utcnow().isoformat() + "Z",
             suggestions=suggestions,
             context=context,
-            docs_url="https://docs.gatewayz.ai/pricing-and-billing/credits",
-            support_url="https://gatewayz.ai/support",
+            docs_url="https://docs.gatewayz.ai/errors",
+            support_url="https://www.gatewayz.ai/contact",
         )
 
         return ErrorResponse(error=error)
@@ -2495,7 +2495,7 @@ class DetailedErrorFactory:
         suggestions = [
             f"Wait {retry_after} seconds for automatic retry",
             "Try a different model that uses a different provider",
-            "Check the status page for provider health: https://status.gatewayz.ai",
+            "Check the status page for provider health: https://www.gatewayz.ai/status",
             "Contact support if the issue persists",
         ]
 
@@ -2509,8 +2509,8 @@ class DetailedErrorFactory:
             timestamp=datetime.utcnow().isoformat() + "Z",
             suggestions=suggestions,
             context=context,
-            docs_url="https://docs.gatewayz.ai/troubleshooting/circuit-breaker",
-            support_url="https://gatewayz.ai/support",
+            docs_url="https://docs.gatewayz.ai/errors",
+            support_url="https://www.gatewayz.ai/contact",
         )
 
         return ErrorResponse(error=error)
