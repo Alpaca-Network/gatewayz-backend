@@ -241,10 +241,9 @@ curl https://gatewayz-api-production.railway.app/api/error-monitor/status
 ### Step 3: Test the API
 
 ```bash
-# Create a test API key
-curl -X POST https://gatewayz-api-production.railway.app/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email":"test@example.com","password":"testpass123"}'
+# Get an API key: sign in at https://beta.gatewayz.ai and create one under
+# Settings -> API keys. (POST /auth/register is disabled unless
+# ENABLE_PUBLIC_EMAIL_REGISTRATION=true.)
 
 # Make a test chat request
 curl -X POST https://gatewayz-api-production.railway.app/v1/chat/completions \

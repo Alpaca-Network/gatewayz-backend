@@ -1500,13 +1500,48 @@ async def privy_auth(
         ) from e
 
 
-@router.post("/auth/register", response_model=UserRegistrationResponse, tags=["authentication"])
+_REGISTRATION_SIGNUP_URL = "https://beta.gatewayz.ai"
+
+
+def _registration_disabled_error() -> HTTPException:
+    return HTTPException(
+        status_code=410,
+        detail={
+            "error": {
+                "message": (
+                    "Self-serve registration through the API is not available. "
+                    f"Create an account and API key at {_REGISTRATION_SIGNUP_URL}."
+                ),
+                "type": "invalid_request_error",
+                "code": "registration_disabled",
+                "status": 410,
+            }
+        },
+    )
+
+
+@router.post(
+    "/auth/register",
+    response_model=UserRegistrationResponse,
+    tags=["authentication"],
+    include_in_schema=False,
+)
 async def register_user(
     request: UserRegistrationRequest,
     background_tasks: BackgroundTasks,
     raw_request: Request,
 ):
-    """Register a new user with username and email"""
+    """Register a new user with username and email.
+
+    Disabled unless ``ENABLE_PUBLIC_EMAIL_REGISTRATION`` is set: it minted an
+    API key and sent a welcome email for any unverified address. Accounts are
+    created through Privy or wallet sign-in instead.
+    """
+    from src.config import Config
+
+    if not Config.ENABLE_PUBLIC_EMAIL_REGISTRATION:
+        raise _registration_disabled_error()
+
     # Rate limit check - 3 attempts per hour per IP (prevent mass account creation)
     client_ip = get_client_ip(raw_request)
     rate_limit_result = await check_auth_rate_limit(client_ip, AuthRateLimitType.REGISTER)
