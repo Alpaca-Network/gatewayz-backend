@@ -30,7 +30,7 @@ from src.models.health_models import (
     SystemHealthResponse,
     UptimeMetricsResponse,
 )
-from src.security.deps import get_api_key
+from src.security.deps import get_api_key, require_admin
 from src.services.simple_health_cache import (
     simple_health_cache,
 )
@@ -1423,7 +1423,7 @@ async def get_health_status(api_key: str = Depends(get_api_key)):
 
 
 @router.get("/health/monitoring/status", response_model=dict[str, Any], tags=["health", "admin"])
-async def get_monitoring_status(api_key: str = Depends(get_api_key)):
+async def get_monitoring_status(_admin_user: dict[str, Any] = Depends(require_admin)):
     """
     Get monitoring service status
 
@@ -1455,7 +1455,7 @@ async def get_monitoring_status(api_key: str = Depends(get_api_key)):
 
 
 @router.post("/health/monitoring/start", response_model=dict[str, Any], tags=["health", "admin"])
-async def start_health_monitoring(api_key: str = Depends(get_api_key)):
+async def start_health_monitoring(_admin_user: dict[str, Any] = Depends(require_admin)):
     """
     Start health monitoring service (deprecated)
 
@@ -1470,7 +1470,7 @@ async def start_health_monitoring(api_key: str = Depends(get_api_key)):
 
 
 @router.post("/health/monitoring/stop", response_model=dict[str, Any], tags=["health", "admin"])
-async def stop_health_monitoring(api_key: str = Depends(get_api_key)):
+async def stop_health_monitoring(_admin_user: dict[str, Any] = Depends(require_admin)):
     """
     Stop health monitoring service (deprecated)
 

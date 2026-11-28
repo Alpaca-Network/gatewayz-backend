@@ -108,7 +108,7 @@ async def create_share_link(
         logger.error(f"Failed to create share link: {e}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to create share link: {str(e)}",
+            detail="Failed to create share link",
         ) from e
 
 
@@ -148,7 +148,7 @@ async def get_my_share_links(
         logger.error(f"Failed to get share links: {e}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to get share links: {str(e)}",
+            detail="Failed to get share links",
         ) from e
 
 
@@ -189,7 +189,7 @@ async def get_shared_chat(
         logger.error(f"Failed to get shared chat: {e}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to get shared chat: {str(e)}",
+            detail="Failed to get shared chat",
         ) from e
 
 
@@ -230,5 +230,5 @@ async def delete_share_link(
         logger.error(f"Failed to delete share link: {e}")
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to delete share link: {str(e)}",
+            detail="Failed to delete share link",
         ) from e

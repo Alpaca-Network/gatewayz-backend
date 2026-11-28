@@ -115,9 +115,7 @@ async def create_session(request: CreateChatSessionRequest, api_key: str = Depen
     except Exception as e:
         total_ms = (time.time() - start_time) * 1000
         logger.error(f"Failed to create chat session after {total_ms:.1f}ms: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to create chat session: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to create chat session") from e
 
 
 @router.get("/sessions", response_model=ChatSessionsListResponse)
@@ -148,7 +146,7 @@ async def get_sessions(
 
     except Exception as e:
         logger.error(f"Failed to get chat sessions: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get chat sessions: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to get chat sessions") from e
 
 
 @router.get("/sessions/{session_id}", response_model=ChatSessionResponse)
@@ -174,7 +172,7 @@ async def get_session(session_id: int, api_key: str = Depends(get_api_key)):
         raise
     except Exception as e:
         logger.error(f"Failed to get chat session: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get chat session: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to get chat session") from e
 
 
 @router.put("/sessions/{session_id}", response_model=ChatSessionResponse)
@@ -207,9 +205,7 @@ async def update_session(
         raise
     except Exception as e:
         logger.error(f"Failed to update chat session: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to update chat session: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to update chat session") from e
 
 
 @router.delete("/sessions/{session_id}")
@@ -233,9 +229,7 @@ async def delete_session(session_id: int, api_key: str = Depends(get_api_key)):
         raise
     except Exception as e:
         logger.error(f"Failed to delete chat session: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to delete chat session: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to delete chat session") from e
 
 
 @router.get("/stats", response_model=ChatSessionStatsResponse)
@@ -256,7 +250,7 @@ async def get_stats(api_key: str = Depends(get_api_key)):
 
     except Exception as e:
         logger.error(f"Failed to get chat stats: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get chat stats: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to get chat stats") from e
 
 
 @router.post("/search", response_model=ChatSessionsListResponse)
@@ -284,9 +278,7 @@ async def search_sessions(request: SearchChatSessionsRequest, api_key: str = Dep
 
     except Exception as e:
         logger.error(f"Failed to search chat sessions: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to search chat sessions: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to search chat sessions") from e
 
 
 @router.post("/sessions/{session_id}/messages")
@@ -321,7 +313,7 @@ async def save_message(
         raise
     except Exception as e:
         logger.error(f"Failed to save message: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to save message: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to save message") from e
 
 
 # OPTIMIZATION: Batch message save endpoint
@@ -396,9 +388,7 @@ async def save_messages_batch(
         raise
     except Exception as e:
         logger.error(f"Failed to batch save messages: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to batch save messages: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to batch save messages") from e
 
 
 # =====================================================
@@ -510,7 +500,7 @@ async def submit_feedback(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Failed to submit feedback: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to submit feedback: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to submit feedback") from e
 
 
 @router.get("/feedback", response_model=MessageFeedbackListResponse)
@@ -565,7 +555,7 @@ async def get_my_feedback(
         raise
     except Exception as e:
         logger.error(f"Failed to get feedback: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get feedback: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to get feedback") from e
 
 
 @router.get("/feedback/stats", response_model=FeedbackStatsResponse)
@@ -602,9 +592,7 @@ async def get_my_feedback_stats(
         raise
     except Exception as e:
         logger.error(f"Failed to get feedback stats: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get feedback stats: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to get feedback stats") from e
 
 
 @router.get("/sessions/{session_id}/feedback", response_model=MessageFeedbackListResponse)
@@ -640,9 +628,7 @@ async def get_session_feedback(
         raise
     except Exception as e:
         logger.error(f"Failed to get session feedback: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to get session feedback: {str(e)}"
-        ) from e
+        raise HTTPException(status_code=500, detail="Failed to get session feedback") from e
 
 
 @router.put("/feedback/{feedback_id}", response_model=MessageFeedbackResponse)
@@ -688,7 +674,7 @@ async def update_my_feedback(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.error(f"Failed to update feedback: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to update feedback: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to update feedback") from e
 
 
 @router.delete("/feedback/{feedback_id}")
@@ -717,4 +703,4 @@ async def delete_my_feedback(
         raise
     except Exception as e:
         logger.error(f"Failed to delete feedback: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete feedback: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to delete feedback") from e

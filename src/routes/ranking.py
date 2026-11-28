@@ -36,7 +36,7 @@ async def get_ranking_models(
 
     except Exception as e:
         logger.error(f"Failed to fetch models: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch models: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to fetch models") from e
 
 
 @router.get("/ranking/apps", tags=["ranking"])
@@ -56,4 +56,4 @@ async def get_ranking_apps():
 
     except Exception as e:
         logger.error(f"Failed to fetch apps: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch apps: {str(e)}") from e
+        raise HTTPException(status_code=500, detail="Failed to fetch apps") from e

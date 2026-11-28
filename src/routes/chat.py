@@ -449,7 +449,7 @@ async def chat_completions(
     request_id_var.set(request_id)
 
     # Never print keys; log masked
-    if Config.IS_TESTING and request:
+    if Config.test_auth_bypass_allowed() and request:
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.lower().startswith("bearer "):
             parts = auth_header.split(" ", 1)
@@ -645,7 +645,7 @@ async def chat_completions(
                 )
 
                 # Fallback user lookup if primary lookup failed (testing only)
-                if not user and Config.IS_TESTING:
+                if not user and Config.test_auth_bypass_allowed():
                     logger.debug("Fallback user lookup invoked for %s", mask_key(api_key))
                     user = await _to_thread(_fallback_get_user, api_key)
 

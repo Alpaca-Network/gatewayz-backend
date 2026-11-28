@@ -346,9 +346,7 @@ async def create_transcription(
         # --- Auth & credit pre-check ---
         user = await loop.run_in_executor(executor, get_user, api_key)
         if not user:
-            if (
-                Config.IS_TESTING or os.environ.get("TESTING", "").lower() in {"1", "true", "yes"}
-            ) and api_key.lower().startswith("test"):
+            if Config.test_auth_bypass_allowed() and api_key.lower().startswith("test"):
                 user = {
                     "id": 0,
                     "credits": 1_000_000.0,
@@ -428,7 +426,7 @@ async def create_transcription(
                     )
                 except Exception as e:
                     logger.error(f"[{request_id}] Whisper API error: {e}")
-                    raise HTTPException(status_code=502, detail=f"Transcription failed: {str(e)}")
+                    raise HTTPException(status_code=502, detail="Transcription failed")
 
             elapsed = max(0.001, time.monotonic() - start)
 
@@ -624,9 +622,7 @@ async def create_transcription_base64(
         # --- Auth & credit pre-check ---
         user = await loop.run_in_executor(executor, get_user, api_key)
         if not user:
-            if (
-                Config.IS_TESTING or os.environ.get("TESTING", "").lower() in {"1", "true", "yes"}
-            ) and api_key.lower().startswith("test"):
+            if Config.test_auth_bypass_allowed() and api_key.lower().startswith("test"):
                 user = {
                     "id": 0,
                     "credits": 1_000_000.0,
@@ -700,7 +696,7 @@ async def create_transcription_base64(
                 )
             except Exception as e:
                 logger.error(f"[{request_id}] Whisper API error: {e}")
-                raise HTTPException(status_code=502, detail=f"Transcription failed: {str(e)}")
+                raise HTTPException(status_code=502, detail="Transcription failed")
 
         elapsed = max(0.001, time.monotonic() - start)
 

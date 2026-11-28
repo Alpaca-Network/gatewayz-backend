@@ -436,7 +436,7 @@ async def get_intelligent_routers():
         logger.error(f"Error fetching routers: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch routers: {str(e)}",
+            detail="Failed to fetch routers",
         )
 
 
@@ -509,7 +509,7 @@ async def get_gateways():
         logger.error(f"Error fetching gateways: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch gateways: {str(e)}",
+            detail="Failed to fetch gateways",
         )
 
 
@@ -581,7 +581,7 @@ async def get_gateways_status():
         logger.error(f"Error fetching gateway status: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch gateway status: {str(e)}",
+            detail="Failed to fetch gateway status",
         )
 
 
@@ -1599,7 +1599,7 @@ async def get_developer_models(
             sanitize_for_logging(developer_name),
             sanitize_for_logging(str(e)),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to get developer models: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get developer models")
 
 
 # ==================== NEW: Gateway & Provider Statistics Endpoints ====================
@@ -1659,7 +1659,7 @@ async def get_provider_statistics(
             sanitize_for_logging(provider_name),
             sanitize_for_logging(str(e)),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to get provider statistics: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get provider statistics")
 
 
 @router.get("/gateway/{gateway}/stats", tags=["statistics"])
@@ -1728,7 +1728,7 @@ async def get_gateway_statistics(
             sanitize_for_logging(gateway),
             sanitize_for_logging(str(e)),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to get gateway statistics: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get gateway statistics")
 
 
 async def get_trending_models_endpoint(
@@ -1807,7 +1807,7 @@ async def get_trending_models_endpoint(
         raise
     except Exception as e:
         logger.error(f"Failed to get trending models: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get trending models: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get trending models")
 
 
 @router.get("/gateways/summary", tags=["statistics"])
@@ -1849,7 +1849,7 @@ async def get_all_gateways_summary_endpoint(
         raise
     except Exception as e:
         logger.error(f"Failed to get gateways summary: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get gateways summary: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get gateways summary")
 
 
 @router.get("/provider/{provider_name}/top-models", tags=["statistics"])
@@ -1915,7 +1915,7 @@ async def get_provider_top_models_endpoint(
             sanitize_for_logging(provider_name),
             sanitize_for_logging(str(e)),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to get top models: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to get top models")
 
 
 # ==================== NEW: Model Comparison Endpoints ====================
@@ -2024,7 +2024,12 @@ async def compare_model_across_gateways(
                     sanitize_for_logging(str(e)),
                 )
                 comparisons.append(
-                    {"gateway": gateway, "available": False, "error": str(e), "model_id": model_id}
+                    {
+                        "gateway": gateway,
+                        "available": False,
+                        "error": "Lookup failed",
+                        "model_id": model_id,
+                    }
                 )
 
         # Calculate recommendation based on pricing
@@ -2055,7 +2060,7 @@ async def compare_model_across_gateways(
             sanitize_for_logging(model_name),
             sanitize_for_logging(str(e)),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to compare model: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to compare model")
 
 
 async def batch_compare_models(
@@ -2153,7 +2158,7 @@ async def batch_compare_models(
                     sanitize_for_logging(normalized_model_id),
                     sanitize_for_logging(str(e)),
                 )
-                results.append({"model_id": normalized_model_id, "error": str(e)})
+                results.append({"model_id": normalized_model_id, "error": "Comparison failed"})
 
         return {
             "success": True,
@@ -2167,7 +2172,7 @@ async def batch_compare_models(
         raise
     except Exception as e:
         logger.error(f"Failed batch comparison: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to batch compare models: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to batch compare models")
 
 
 # ============================================================================
@@ -2570,7 +2575,7 @@ async def get_unique_models_with_providers(
 
     except Exception as e:
         logger.error(f"Error fetching unique models: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch unique models: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to fetch unique models")
 
 
 @router.post("/models/batch-compare", tags=["comparison"])
@@ -2845,7 +2850,7 @@ async def search_models(
 
     except Exception as e:
         logger.error(f"Failed to search models: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to search models: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to search models")
 
 
 @router.get("/models/{developer_name}", tags=["models"])

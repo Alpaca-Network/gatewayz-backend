@@ -734,6 +734,14 @@ def create_app() -> FastAPI:
     except ImportError as e:
         logger.warning(f"  [SKIP] Circuit breaker status router not loaded: {e}")
 
+    # ==================== Public API Reference ====================
+    # /docs and /openapi.json stay public for API users; admin and internal
+    # operations routes are left out of the published schema (they keep their
+    # own auth checks either way).
+    from src.utils.public_openapi import install_public_openapi
+
+    install_public_openapi(app)
+
     # ==================== Exception Handlers ====================
 
     @app.exception_handler(HTTPException)

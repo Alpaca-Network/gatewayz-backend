@@ -144,6 +144,18 @@ class Config:
         "yes",
     }
 
+    @classmethod
+    def test_auth_bypass_allowed(cls) -> bool:
+        """True only in a test run that is not production.
+
+        Test mode (APP_ENV=test/testing or TESTING=1) lets the suite skip real
+        key lookups. A production process must never honour it, even if a test
+        flag is set there by mistake, so APP_ENV=production always wins.
+        """
+        if cls.IS_PRODUCTION:
+            return False
+        return cls.IS_TESTING or os.environ.get("TESTING", "").lower() in {"1", "true", "yes"}
+
     # Abuse / Cost Controls
     # Anonymous (unauthenticated) inference is off by default. Set to "true" to allow.
     ANONYMOUS_ENABLED = os.environ.get("ANONYMOUS_ENABLED", "false").lower() in {"1", "true", "yes"}

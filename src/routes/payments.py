@@ -410,7 +410,7 @@ async def get_payment_intent(
         intent = stripe_service.retrieve_payment_intent(payment_intent_id)
     except Exception as e:
         logger.error(f"Error retrieving payment intent: {e}")
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail="Payment intent not found") from e
 
     # Authorization: ensure the intent belongs to the caller (prevent IDOR).
     _assert_stripe_object_owner(
