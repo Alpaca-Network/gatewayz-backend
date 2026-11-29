@@ -522,7 +522,8 @@ def get_total_revenue(
     try:
         client = get_supabase_client()
 
-        query = client.table("payments").select("amount, currency, status, created_at")
+        # payments has amount_usd and amount_cents; there is no "amount" column.
+        query = client.table("payments").select("amount_usd, currency, status, created_at")
 
         if start_date:
             query = query.gte("created_at", start_date.isoformat())
@@ -540,7 +541,7 @@ def get_total_revenue(
 
         for payment in payments:
             currency = payment.get("currency", "usd")
-            amount = payment.get("amount_usd", payment.get("amount", 0))
+            amount = float(payment.get("amount_usd") or 0)
 
             if currency not in revenue_by_currency:
                 revenue_by_currency[currency] = 0

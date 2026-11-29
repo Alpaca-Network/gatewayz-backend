@@ -571,6 +571,10 @@ class TestPaymentStatistics:
         revenue = get_total_revenue(start_date=start, end_date=end)
 
         assert revenue["total_transactions"] == 3
+        # Only real columns: payments has no "amount" column.
+        selected = table_mock.select.call_args[0][0]
+        assert "amount_usd" in selected
+        assert "amount," not in selected and not selected.startswith("amount ")
         assert revenue["revenue_by_currency"]["usd"] == 300.00
         assert revenue["revenue_by_currency"]["eur"] == 50.00
 
