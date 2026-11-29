@@ -2,13 +2,22 @@
 
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.main import app
 from src.security.deps import get_user_id
 
 client = TestClient(app)
-app.dependency_overrides[get_user_id] = lambda: 42
+
+
+@pytest.fixture(autouse=True)
+def _as_user_42():
+    # Set per test: other test modules clear app.dependency_overrides, so a
+    # module-level override made these tests fail (401) depending on order.
+    app.dependency_overrides[get_user_id] = lambda: 42
+    yield
+    app.dependency_overrides.pop(get_user_id, None)
 
 
 @patch("src.routes.gpu_earnings.get_payout_tiers")
