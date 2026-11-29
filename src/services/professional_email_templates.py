@@ -14,7 +14,7 @@ class ProfessionalEmailTemplates:
     def __init__(
         self,
         app_name: str = "Gatewayz",
-        app_url: str = "https://betagatewayz.ai",
+        app_url: str = "https://beta.gatewayz.ai",
         support_email: str = None,
     ):
         self.app_name = app_name

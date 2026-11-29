@@ -121,3 +121,56 @@ def test_public_gateway_health_scrubs_provider_error_text():
     assert body["data"]["openai"]["error"] == "Health check failed"
     assert body["data"]["groq"]["error"] is None
     assert body["summary"]["unhealthy"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic GETs left public after #2524 (11-28 audit follow-up)
+# ---------------------------------------------------------------------------
+
+ADMIN_ONLY_DIAGNOSTICS = [
+    "/health/google-vertex",
+    "/health/catalog/unpriced",
+    "/health/providers/import-status",
+]
+
+
+@pytest.mark.parametrize("path", ADMIN_ONLY_DIAGNOSTICS)
+def test_diagnostics_reject_anonymous_caller(client, path):
+    response = client.get(path)
+    assert response.status_code in (401, 403), response.text
+
+
+@pytest.mark.parametrize("path", ADMIN_ONLY_DIAGNOSTICS)
+def test_diagnostics_reject_non_admin_key(client, path):
+    app.dependency_overrides[get_current_user] = lambda: REGULAR_USER
+    response = client.get(path, headers={"Authorization": "Bearer gw_test_regular"})
+    assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize("path", ADMIN_ONLY_DIAGNOSTICS)
+def test_diagnostics_not_in_public_openapi(path):
+    assert path not in app.openapi()["paths"]
+
+
+def test_diagnostics_still_served_to_admins(client):
+    from src.security.deps import require_admin
+
+    app.dependency_overrides[require_admin] = lambda: {"id": 1, "role": "admin"}
+    with (
+        patch(
+            "src.services.providers.google_vertex_client.diagnose_google_vertex_credentials",
+            return_value={"health_status": "healthy", "steps": []},
+        ),
+        patch(
+            "src.services.pricing.pricing_lookup.get_unpriced_models",
+            return_value=[],
+        ),
+    ):
+        for path in ADMIN_ONLY_DIAGNOSTICS:
+            response = client.get(path, headers={"Authorization": "Bearer gw_live_admin"})
+            assert response.status_code == 200, (path, response.text)
+
+
+def test_basic_liveness_stays_public(client):
+    response = client.get("/health")
+    assert response.status_code not in (401, 403), response.text

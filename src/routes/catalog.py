@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import time
+import warnings
 
 # orjson is 5-10x faster than stdlib json for large payloads; use it when available.
 # Add orjson to requirements.txt to enable: `orjson>=3.9`
@@ -524,17 +525,19 @@ async def get_gateways_status():
     - Cache age
     - Last error message (if any)
     """
-    from src.services.model_catalog_cache import (
-        get_gateway_error_message,
-        is_gateway_in_error_state,
-    )
+    # The error-state helpers live in src.cache (as src.services.models uses
+    # them). This used to import them from model_catalog_cache, which does not
+    # define them, so every call raised ImportError outside the try and 500'd.
+    from src.cache import get_gateway_error_message, is_gateway_in_error_state
 
     try:
         status_list = []
         for gateway_id, config in get_gateway_registry().items():
-            # Get error state
-            in_error_state = is_gateway_in_error_state(gateway_id)
-            error_message = get_gateway_error_message(gateway_id) if in_error_state else None
+            # Get error state (the helpers are deprecated shims that warn on use)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                in_error_state = is_gateway_in_error_state(gateway_id)
+                error_message = get_gateway_error_message(gateway_id) if in_error_state else None
 
             # Get cached model count
             try:
@@ -543,7 +546,8 @@ async def get_gateways_status():
             except Exception as e:
                 model_count = 0
                 if not in_error_state:
-                    error_message = str(e)
+                    # Public endpoint: never echo raw exception text.
+                    error_message = "Model cache lookup failed"
                 logger.warning(
                     "Failed to get cached model count for gateway '%s': %s", gateway_id, e
                 )

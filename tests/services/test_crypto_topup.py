@@ -145,6 +145,29 @@ class FakeLedger:
         return sum(g["credits"] for g in self.grants.values() if g["user_id"] == user_id)
 
 
+class FakePayments:
+    """record_crypto_payment: one row per credit_request_id."""
+
+    def __init__(self):
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.fail = False
+        self.lock = threading.Lock()
+
+    def record_crypto_payment(self, *, user_id, credit_request_id, amount_usd, metadata):
+        if self.fail:
+            raise RuntimeError("payments insert failed")
+        with self.lock:
+            return self.rows.setdefault(
+                credit_request_id,
+                {
+                    "user_id": user_id,
+                    "credit_request_id": credit_request_id,
+                    "amount_usd": amount_usd,
+                    "metadata": metadata,
+                },
+            )
+
+
 @pytest.fixture
 def env(monkeypatch):
     for chain in ("BASE", "ETHEREUM", "BASE_SEPOLIA"):
@@ -163,7 +186,7 @@ def env(monkeypatch):
 
 @pytest.fixture
 def world(env, monkeypatch):
-    fake_db, ledger = FakeDB(), FakeLedger()
+    fake_db, ledger, payments = FakeDB(), FakeLedger(), FakePayments()
     rpc = {"client": FakeRpc(_receipt())}
     wallets = {USER: {WALLET}, OTHER_USER: {OTHER_WALLET}}
     monkeypatch.setattr(svc.db, "get_claims_for_tx", fake_db.get_claims_for_tx)
@@ -176,7 +199,16 @@ def world(env, monkeypatch):
 
     monkeypatch.setattr(users, "add_credits_to_user", ledger.add_credits_to_user)
     monkeypatch.setattr(ct, "get_transaction_by_request_id", ledger.get_transaction_by_request_id)
-    return {"db": fake_db, "ledger": ledger, "rpc": rpc, "wallets": wallets}
+    import src.db.payments as payments_db
+
+    monkeypatch.setattr(payments_db, "record_crypto_payment", payments.record_crypto_payment)
+    return {
+        "db": fake_db,
+        "ledger": ledger,
+        "payments": payments,
+        "rpc": rpc,
+        "wallets": wallets,
+    }
 
 
 def _set_receipt(world, receipt, **kw):
@@ -649,3 +681,45 @@ async def test_rpc_client_errors_never_carry_the_url(response):
         await client.fetch(TX)
     assert "fake-token" not in str(exc.value) and "rpc.example" not in str(exc.value)
     assert exc.value.__cause__ is None
+
+
+# ==================== payments row ====================
+
+
+async def test_credited_claim_writes_one_completed_crypto_payment(world):
+    _set_receipt(world, _receipt([_log(amount=1_234_567)]))
+    await svc.claim(USER, "base", TX)
+    await svc.claim(USER, "base", TX)  # repeat claim: no second row
+    payments = world["payments"].rows
+    assert len(payments) == 1
+    row = next(iter(payments.values()))
+    assert row["user_id"] == USER
+    assert row["amount_usd"] == Decimal("1.234567")
+    meta = row["metadata"]
+    assert meta["provider"] == "crypto"
+    assert meta["chain"] == "base"
+    assert meta["tx_hash"] == TX
+    assert meta["log_indexes"] == [0]
+    assert row["credit_request_id"] == svc.request_id_for("base", TX, [0])
+
+
+async def test_payment_row_failure_does_not_fail_the_credit(world):
+    world["payments"].fail = True
+    out = await svc.claim(USER, "base", TX)
+    assert out.http_status == 200 and out.data["status"] == "credited"
+    assert world["ledger"].total() == 5.0
+    assert world["payments"].rows == {}
+
+
+async def test_missing_payment_row_is_healed_when_credit_already_in_ledger(world):
+    request_id = svc.request_id_for("base", TX, [0])
+    world["ledger"].grants[request_id] = {"user_id": USER, "credits": 5.0}
+    world["db"].rows.append(
+        _stored_row(
+            credit_request_id=request_id,
+            created_at=(datetime.now(UTC) - timedelta(minutes=5)).isoformat(),
+        )
+    )
+    await svc.claim(USER, "base", TX)
+    assert list(world["payments"].rows) == [request_id]
+    assert world["ledger"].calls == 0

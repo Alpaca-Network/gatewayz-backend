@@ -61,7 +61,7 @@ client = TestClient(test_app)
 
 
 def _user(**overrides):
-    base = {"id": 42, "auth_method": "email", "environment_tag": "live", "credits": 0}
+    base = {"id": 42, "auth_method": "email", "environment_tag": "live", "purchased_credits": 0}
     base.update(overrides)
     return base
 
@@ -97,7 +97,7 @@ def test_request_identity_is_frozen():
 
 @patch("src.security.identity.get_user")
 def test_valid_api_key_resolves_api_key_identity(mock_get_user):
-    mock_get_user.return_value = _user(id=7, auth_method="email", credits=5)
+    mock_get_user.return_value = _user(id=7, auth_method="email", purchased_credits=5)
 
     fake_mod = _fake_user_wallets_module(
         rows=[{"wallet_address": "0xabc", "is_primary": True, "source": "link"}]
@@ -121,7 +121,7 @@ def test_valid_api_key_resolves_api_key_identity(mock_get_user):
 
 @patch("src.security.identity.get_user")
 def test_wallet_linked_user_has_primary_wallet(mock_get_user):
-    mock_get_user.return_value = _user(id=9, auth_method="wallet", credits=0)
+    mock_get_user.return_value = _user(id=9, auth_method="wallet", purchased_credits=0)
 
     fake_mod = _fake_user_wallets_module(
         rows=[{"wallet_address": "0xdef", "is_primary": True, "source": "signup"}]
@@ -139,7 +139,7 @@ def test_wallet_linked_user_has_primary_wallet(mock_get_user):
 
 @patch("src.security.identity.get_user")
 def test_wallet_linked_user_with_payment_signal_is_not_guest(mock_get_user):
-    mock_get_user.return_value = _user(id=10, auth_method="wallet", credits=25.0)
+    mock_get_user.return_value = _user(id=10, auth_method="wallet", purchased_credits=25.0)
 
     fake_mod = _fake_user_wallets_module(
         rows=[{"wallet_address": "0xfee", "is_primary": True, "source": "signup"}]

@@ -752,8 +752,12 @@ async def get_catalog_models(
         }
 
 
-@router.get("/health/catalog/unpriced", tags=["health", "catalog"])
-async def get_unpriced_catalog_models():
+@router.get(
+    "/health/catalog/unpriced", tags=["health", "catalog", "admin"], include_in_schema=False
+)
+async def get_unpriced_catalog_models(
+    _admin_user: dict[str, Any] = Depends(require_admin),
+):
     """Models dropped from the catalog because they have no price.
 
     A model with no price cannot be billed, so it is never listed (North Star
@@ -1485,8 +1489,10 @@ async def stop_health_monitoring(_admin_user: dict[str, Any] = Depends(require_a
     }
 
 
-@router.get("/health/google-vertex", tags=["health"])
-async def check_google_vertex_health():
+@router.get("/health/google-vertex", tags=["health", "admin"], include_in_schema=False)
+async def check_google_vertex_health(
+    _admin_user: dict[str, Any] = Depends(require_admin),
+):
     """
     Check Google Vertex AI provider health
 
@@ -1496,8 +1502,8 @@ async def check_google_vertex_health():
     - Access token generation status
     - Overall health status
 
-    This endpoint does not require authentication and provides diagnostic information
-    that can help troubleshoot Google Vertex AI integration issues.
+    Admin-only: the diagnosis describes credential setup, which is internal.
+    It helps troubleshoot Google Vertex AI integration issues.
 
     Example response:
     ```json
@@ -1550,10 +1556,10 @@ async def check_google_vertex_health():
 def _public_vertex_diagnosis(diagnosis: dict) -> dict:
     """The diagnosis without exception text, credential paths or account emails.
 
-    /health/google-vertex is unauthenticated. Step details and the error field
-    can contain raw exception messages, the credentials file path and the
-    service-account email, so only booleans and the credential source type are
-    returned; the full diagnosis is logged server-side when unhealthy.
+    /health/google-vertex is admin-only now, but redaction stays as defence in depth.
+    Step details and the error field can contain raw exception messages, the credentials
+    file path and the service-account email, so only booleans and the credential source
+    type are returned; the full diagnosis is logged server-side when unhealthy.
     """
     public = {
         "credentials_available": bool(diagnosis.get("credentials_available")),
@@ -1646,8 +1652,10 @@ async def database_health():
     return JSONResponse(status_code=503, content=_database_health_body("unhealthy", "unavailable"))
 
 
-@router.get("/health/providers/import-status", tags=["health", "admin"])
-async def get_provider_import_status():
+@router.get("/health/providers/import-status", tags=["health", "admin"], include_in_schema=False)
+async def get_provider_import_status(
+    _admin_user: dict[str, Any] = Depends(require_admin),
+):
     """
     Check provider import status (for debugging)
 

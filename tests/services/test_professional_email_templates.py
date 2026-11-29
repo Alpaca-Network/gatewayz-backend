@@ -21,3 +21,11 @@ class TestProfessionalEmailTemplates:
         from src.services import professional_email_templates
 
         assert hasattr(professional_email_templates, "__name__")
+
+    def test_default_app_url_and_support_email_use_real_hosts(self):
+        """Default URL is beta.gatewayz.ai (not the betagatewayz.ai typo)."""
+        from src.services.professional_email_templates import ProfessionalEmailTemplates
+
+        templates = ProfessionalEmailTemplates()
+        assert templates.app_url == "https://beta.gatewayz.ai"
+        assert templates.support_email == "support@gatewayz.ai"
