@@ -37,6 +37,7 @@ ALLOWLIST = {
     ("POST", "/auth/password-reset"): "password reset request",
     ("POST", "/auth/reset-password"): "password reset with emailed token",
     ("POST", "/auth/wallet/nonce"): "wallet login nonce",
+    ("POST", "/v1/contact"): "public gatewayz.ai lead form; bot trap + DB-counted rate limits",
     ("POST", "/auth/wallet/verify"): "wallet login signature verification",
     # Authenticates in the handler: API key via get_api_key, or a verified
     # Privy access token (always verified, whatever PRIVY_TOKEN_VERIFICATION says).

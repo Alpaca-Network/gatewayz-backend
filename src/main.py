@@ -528,6 +528,9 @@ def create_app() -> FastAPI:
         # /v1/credits/crypto/claim, GET /v1/credits/crypto/claims. Behind
         # CRYPTO_TOPUP_ENABLED (src/services/billing/crypto_topup.py).
         ("crypto_topup", "Stablecoin Top-Up"),
+        # Public contact / lead form for gatewayz.ai: POST /v1/contact. Replaces
+        # the beta-landing send-contact-email edge function (src/routes/contact.py).
+        ("contact", "Public Contact Form"),
     ]
 
     # Define non-v1 routes (loaded directly on app without prefix)
