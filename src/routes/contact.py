@@ -90,7 +90,11 @@ def _count(client, since: datetime, column: str | None = None, value: str | None
     """Rows since ``since`` (optionally where column == value). Fails open: a count
     error never blocks a real lead, it is logged instead."""
     try:
-        q = client.table("contact_submissions").select("id", count="exact").gte("created_at", since.isoformat())
+        q = (
+            client.table("contact_submissions")
+            .select("id", count="exact")
+            .gte("created_at", since.isoformat())
+        )
         if column:
             q = q.eq(column, value)
         return int(q.limit(1).execute().count or 0)
@@ -156,7 +160,13 @@ def submit_contact(body: ContactRequest, request: Request) -> dict:
         logger.error("contact: failed to save submission (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail={"error": {"message": "Failed to save submission", "type": "server_error", "code": "save_failed"}},
+            detail={
+                "error": {
+                    "message": "Failed to save submission",
+                    "type": "server_error",
+                    "code": "save_failed",
+                }
+            },
         ) from e
 
     result = send_email(
@@ -176,5 +186,10 @@ def submit_contact(body: ContactRequest, request: Request) -> dict:
             logger.warning("contact: could not record email status (%s)", type(e).__name__)
 
     # No personal data in logs: the submission itself is in contact_submissions.
-    logger.info("contact: submission saved id=%s email_sent=%s err=%s", submission_id, result.sent, result.error)
+    logger.info(
+        "contact: submission saved id=%s email_sent=%s err=%s",
+        submission_id,
+        result.sent,
+        result.error,
+    )
     return {"success": True, "saved": True, "email_sent": result.sent}
