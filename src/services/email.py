@@ -59,6 +59,7 @@ def send_email(
     html: str,
     text: str | None = None,
     tags: list[dict[str, str]] | None = None,
+    reply_to: str | None = None,
 ) -> EmailResult:
     """Send one email via Resend. Never raises.
 
@@ -85,6 +86,8 @@ def send_email(
     }
     if text:
         payload["text"] = text
+    if reply_to:
+        payload["reply_to"] = reply_to
     # Shared Resend account: every send is tagged with its business so logs can be filtered.
     payload["tags"] = [*_BUSINESS_TAGS, *(tags or [])]
 
