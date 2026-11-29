@@ -105,7 +105,7 @@ Model exists but is temporarily unavailable.
 **How to fix:**
 - Try again in a few minutes
 - Use an alternative model
-- Check https://status.gatewayz.ai
+- Check https://www.gatewayz.ai/status
 
 #### MODEL_DEPRECATED (410)
 
@@ -435,7 +435,7 @@ All failover providers failed.
 
 **How to fix:**
 - Wait and retry
-- Check https://status.gatewayz.ai
+- Check https://www.gatewayz.ai/status
 - Contact support if persistent
 
 ### 8. Server Errors (500, 503)
@@ -473,7 +473,7 @@ Service temporarily unavailable.
 
 **How to fix:**
 - Wait and retry
-- Check https://status.gatewayz.ai
+- Check https://www.gatewayz.ai/status
 
 ## Using Request IDs for Support
 
@@ -620,7 +620,7 @@ except HTTPError as e:
 - [Model Catalog](https://docs.gatewayz.ai/models)
 - [Authentication Guide](https://docs.gatewayz.ai/authentication)
 - [Rate Limits](https://docs.gatewayz.ai/rate-limits)
-- [Status Page](https://status.gatewayz.ai)
+- [Status Page](https://www.gatewayz.ai/status)
 - [Support](https://gatewayz.ai/support)
 
 ## Changelog

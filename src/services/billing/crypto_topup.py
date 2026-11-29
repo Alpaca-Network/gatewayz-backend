@@ -18,6 +18,9 @@ Flow (docs/api/crypto-topup.md):
    idempotent on a request_id derived from the transfers. A transfer can
    therefore be credited once, to one account, however many times or from
    however many accounts it is claimed.
+5. Once credited, the claim gets one completed ``payments`` row
+   (payment_method ``crypto``, chain and tx hash in metadata), idempotent on
+   the same request_id, so it shows in payment history and admin revenue.
 
 1 token unit = 1 USD of credits, computed with integers only (raw amount and
 the token's decimals) and turned into the ledger's float dollars at the last
@@ -412,6 +415,62 @@ def _add_credits(
     return amount
 
 
+def _record_payment(
+    *,
+    user_id: int,
+    chain: cfg.ChainConfig,
+    tx_hash: str,
+    rows: list[dict[str, Any]],
+    request_id: str,
+) -> None:
+    """Write the claim's completed ``payments`` row so it shows in payment
+    history and admin revenue like a card top-up. Idempotent per claim
+    (request_id). Blocking. Never raises: the credit has already been added,
+    so a failure here is logged and sent to Sentry, and the next claim of the
+    same transaction that reaches the ledger check writes it."""
+    from src.db.payments import record_crypto_payment
+
+    amount = sum((Decimal(str(r["amount_usd"])) for r in rows), Decimal(0))
+    tokens = sorted({str(r["token_symbol"]) for r in rows})
+    try:
+        record_crypto_payment(
+            user_id=user_id,
+            credit_request_id=request_id,
+            amount_usd=amount,
+            metadata={
+                "source": TRANSACTION_TYPE,
+                "provider": "crypto",
+                "chain": chain.spec.key,
+                "chain_id": chain.spec.chain_id,
+                "token": "/".join(tokens),
+                "tx_hash": tx_hash,
+                "log_indexes": sorted(int(r["log_index"]) for r in rows),
+                "from_addresses": sorted({str(r["from_address"]) for r in rows}),
+                "block_number": rows[0].get("block_number"),
+            },
+        )
+    except Exception as e:  # noqa: BLE001 - the credit already succeeded
+        logger.error(
+            "crypto_topup payments row failed: user=%s chain=%s tx=%s err=%s",
+            user_id,
+            chain.spec.key,
+            tx_hash,
+            type(e).__name__,
+        )
+        try:
+            from src.utils.sentry_context import capture_error
+
+            capture_error(
+                e,
+                context_type="crypto_topup",
+                context_data={"user_id": user_id, "chain": chain.spec.key, "tx_hash": tx_hash},
+                tags={"crypto_topup": "payment_row_failed", "chain": chain.spec.key},
+                level="error",
+            )
+        except Exception:  # noqa: BLE001 - alerting never breaks a credit
+            pass
+
+
 def _alert_if_large(user_id: int, chain: cfg.ChainConfig, tx_hash: str, amount: Decimal) -> None:
     if amount < cfg.limits().alert_usd:
         return
@@ -452,6 +511,15 @@ async def _credit_group(
     ids = [r["id"] for r in rows]
     if await asyncio.to_thread(get_transaction_by_request_id, request_id):
         await asyncio.to_thread(db.set_status, ids, "credited")
+        # Heals a claim whose payments row was not written after its credit.
+        await asyncio.to_thread(
+            _record_payment,
+            user_id=user_id,
+            chain=chain,
+            tx_hash=tx_hash,
+            rows=rows,
+            request_id=request_id,
+        )
         return Decimal(0)
     try:
         amount = await asyncio.to_thread(
@@ -482,6 +550,14 @@ async def _credit_group(
     await asyncio.to_thread(db.set_status, ids, "credited")
     for r in rows:
         r["status"] = "credited"
+    await asyncio.to_thread(
+        _record_payment,
+        user_id=user_id,
+        chain=chain,
+        tx_hash=tx_hash,
+        rows=rows,
+        request_id=request_id,
+    )
     logger.info(
         "crypto_topup credited: user=%s chain=%s tx=%s logs=%s usd=%s",
         user_id,

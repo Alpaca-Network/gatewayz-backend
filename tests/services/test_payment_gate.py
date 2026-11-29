@@ -40,29 +40,48 @@ class TestPaymentSignal:
 
     def test_no_payments_and_no_credits_fails(self):
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            allowed, reason = has_payment_signal({"id": 1, "credits": 0})
+            allowed, reason = has_payment_signal({"id": 1, "purchased_credits": 0})
         assert allowed is False
         assert reason == "no_payment_signal"
 
     def test_credit_balance_counts_as_a_signal(self):
         """Covers admin grants, coupons and partner trials, all human-gated."""
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            allowed, reason = has_payment_signal({"id": 1, "credits": 5.0})
+            allowed, reason = has_payment_signal({"id": 1, "purchased_credits": 5.0})
         assert allowed is True
         assert "credit_balance" in reason
+
+    def test_subscription_allowance_counts_as_a_signal(self):
+        with patch("src.db.payments.get_user_payments", return_value=[]):
+            allowed, reason = has_payment_signal({"id": 1, "subscription_allowance": 3.5})
+        assert allowed is True
+        assert reason == "credit_balance=$3.50"
+
+    def test_dropped_legacy_credits_column_is_ignored(self):
+        """users.credits was dropped; a stale key in a dict must not count."""
+        with patch("src.db.payments.get_user_payments", return_value=[]):
+            allowed, _ = has_payment_signal(
+                {"id": 1, "credits": 50.0, "subscription_allowance": 0, "purchased_credits": None}
+            )
+        assert allowed is False
+
+    def test_spendable_balance_matches_user_balance_endpoint(self):
+        user = {"subscription_allowance": "2.25", "purchased_credits": 7.75}
+        assert payment_gate.spendable_balance_usd(user) == 10.0
+        assert payment_gate.spendable_balance_usd({"purchased_credits": "bad"}) == 0.0
 
     def test_failed_payments_do_not_count(self):
         with patch(
             "src.db.payments.get_user_payments",
             return_value=[{"amount_usd": 100.0, "status": "failed"}],
         ):
-            allowed, _ = has_payment_signal({"id": 1, "credits": 0})
+            allowed, _ = has_payment_signal({"id": 1, "purchased_credits": 0})
         assert allowed is False
 
     def test_payment_lookup_failure_falls_through_to_credits(self):
         """Infrastructure trouble must not lock out a paying customer."""
         with patch("src.db.payments.get_user_payments", side_effect=RuntimeError("db down")):
-            allowed, reason = has_payment_signal({"id": 1, "credits": 20.0})
+            allowed, reason = has_payment_signal({"id": 1, "purchased_credits": 20.0})
         assert allowed is True
         assert "credit_balance" in reason
 
@@ -71,7 +90,7 @@ class TestPaymentSignal:
             "src.db.payments.get_user_payments",
             return_value=[{"amount_cents": 500, "status": "paid"}],
         ):
-            allowed, _ = has_payment_signal({"id": 1, "credits": 0})
+            allowed, _ = has_payment_signal({"id": 1, "purchased_credits": 0})
         assert allowed is True
 
     def test_below_minimum_does_not_pass(self, monkeypatch):
@@ -80,24 +99,24 @@ class TestPaymentSignal:
             "src.db.payments.get_user_payments",
             return_value=[{"amount_usd": 1.0, "status": "succeeded"}],
         ):
-            allowed, _ = has_payment_signal({"id": 1, "credits": 0})
+            allowed, _ = has_payment_signal({"id": 1, "purchased_credits": 0})
         assert allowed is False
 
 
 class TestEnvironmentGating:
     def test_test_environment_is_free(self):
         """Evaluation must not require a card."""
-        allowed, reason = check_live_key_allowed({"id": 1, "credits": 0}, "test")
+        allowed, reason = check_live_key_allowed({"id": 1, "purchased_credits": 0}, "test")
         assert allowed is True
         assert reason == "ungated_environment"
 
     def test_development_environment_is_free(self):
-        allowed, _ = check_live_key_allowed({"id": 1, "credits": 0}, "development")
+        allowed, _ = check_live_key_allowed({"id": 1, "purchased_credits": 0}, "development")
         assert allowed is True
 
     def test_live_environment_blocked_without_payment(self):
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            allowed, _ = check_live_key_allowed({"id": 1, "credits": 0}, "live")
+            allowed, _ = check_live_key_allowed({"id": 1, "purchased_credits": 0}, "live")
         assert allowed is False
 
     def test_live_environment_allowed_with_payment(self):
@@ -110,12 +129,12 @@ class TestEnvironmentGating:
 
     def test_case_insensitive_environment(self):
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            allowed, _ = check_live_key_allowed({"id": 1, "credits": 0}, "LIVE")
+            allowed, _ = check_live_key_allowed({"id": 1, "purchased_credits": 0}, "LIVE")
         assert allowed is False
 
     def test_disabled_gate_allows_everything(self, monkeypatch):
         monkeypatch.setenv("REQUIRE_PAYMENT_FOR_LIVE_KEYS", "false")
-        allowed, reason = check_live_key_allowed({"id": 1, "credits": 0}, "live")
+        allowed, reason = check_live_key_allowed({"id": 1, "purchased_credits": 0}, "live")
         assert allowed is True
         assert reason == "gate_disabled"
 
@@ -131,7 +150,9 @@ class TestResolveKeyEnvironment:
 
     def test_new_unpaid_account_is_downgraded_to_test(self):
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            env, downgraded = payment_gate.resolve_key_environment({"id": 1, "credits": 0}, "live")
+            env, downgraded = payment_gate.resolve_key_environment(
+                {"id": 1, "purchased_credits": 0}, "live"
+            )
         assert env == "test"
         assert downgraded is True
 
@@ -146,26 +167,34 @@ class TestResolveKeyEnvironment:
 
     def test_test_environment_is_never_downgraded(self):
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            env, downgraded = payment_gate.resolve_key_environment({"id": 1, "credits": 0}, "test")
+            env, downgraded = payment_gate.resolve_key_environment(
+                {"id": 1, "purchased_credits": 0}, "test"
+            )
         assert env == "test"
         assert downgraded is False
 
     def test_missing_request_defaults_to_live_then_downgrades(self):
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            env, downgraded = payment_gate.resolve_key_environment({"id": 1, "credits": 0}, None)
+            env, downgraded = payment_gate.resolve_key_environment(
+                {"id": 1, "purchased_credits": 0}, None
+            )
         assert env == "test"
         assert downgraded is True
 
     def test_kill_switch_restores_live(self, monkeypatch):
         monkeypatch.setenv("REQUIRE_PAYMENT_FOR_LIVE_KEYS", "false")
-        env, downgraded = payment_gate.resolve_key_environment({"id": 1, "credits": 0}, "live")
+        env, downgraded = payment_gate.resolve_key_environment(
+            {"id": 1, "purchased_credits": 0}, "live"
+        )
         assert env == "live"
         assert downgraded is False
 
     def test_account_with_granted_credits_keeps_live(self):
         """Admin grants and coupons are human-gated, so they still qualify."""
         with patch("src.db.payments.get_user_payments", return_value=[]):
-            env, _ = payment_gate.resolve_key_environment({"id": 1, "credits": 25.0}, "live")
+            env, _ = payment_gate.resolve_key_environment(
+                {"id": 1, "purchased_credits": 25.0}, "live"
+            )
         assert env == "live"
 
     def test_downgrade_notice_tells_the_user_how_to_unlock(self):

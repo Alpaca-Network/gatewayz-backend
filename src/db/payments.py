@@ -6,6 +6,7 @@ CRUD operations for payment records in Supabase
 
 import logging
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from src.config.supabase_config import execute_with_retry, get_supabase_client
@@ -92,6 +93,82 @@ def create_payment(
     except Exception as e:
         logger.error(f"Error creating payment: {e}", exc_info=True)
         return None
+
+
+CRYPTO_PAYMENT_METHOD = "crypto"
+
+
+def _is_unique_violation(error: Exception) -> bool:
+    text = f"{getattr(error, 'code', '')} {error}"
+    return "23505" in text or "duplicate key" in text
+
+
+def get_crypto_payment(credit_request_id: str) -> dict[str, Any] | None:
+    """The payments row of one stablecoin claim, if recorded. Raises on DB error."""
+    result = (
+        get_supabase_client()
+        .table("payments")
+        .select("*")
+        .eq("payment_method", CRYPTO_PAYMENT_METHOD)
+        .eq("metadata->>credit_request_id", credit_request_id)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
+
+
+def record_crypto_payment(
+    *,
+    user_id: int,
+    credit_request_id: str,
+    amount_usd: Decimal,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Write the completed ``payments`` row for a credited stablecoin claim.
+
+    Idempotent per claim: keyed on ``metadata.credit_request_id`` (the
+    credit_transactions.request_id of the grant), backed by the unique index
+    ``uq_payments_crypto_credit_request`` so a concurrent retry cannot write a
+    second row. Returns the existing or new row. Raises on a database error.
+
+    ``amount_usd`` is the exact token amount; the dollar columns are rounded to
+    cents (numeric(10,2) / integer cents) and the exact value stays in metadata.
+    """
+    existing = get_crypto_payment(credit_request_id)
+    if existing:
+        return existing
+
+    cents = int((amount_usd * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    now = datetime.now(UTC).isoformat()
+    row = {
+        "user_id": user_id,
+        "amount_usd": cents / 100,
+        "amount_cents": cents,
+        "credits_purchased": cents,  # same convention as create_payment
+        "bonus_credits": 0,
+        "currency": "usd",
+        "payment_method": CRYPTO_PAYMENT_METHOD,
+        "status": "completed",
+        "metadata": {
+            **metadata,
+            "credit_request_id": credit_request_id,
+            "amount_usd_exact": str(amount_usd),
+        },
+        "created_at": now,
+        "completed_at": now,
+    }
+    try:
+        result = get_supabase_client().table("payments").insert(row).execute()
+    except Exception as e:
+        if _is_unique_violation(e):
+            # A concurrent request recorded the same claim first.
+            existing = get_crypto_payment(credit_request_id)
+            if existing:
+                return existing
+        raise
+    if not result.data:
+        raise RuntimeError("payments insert returned no row")
+    return result.data[0]
 
 
 # ==================== Read ====================

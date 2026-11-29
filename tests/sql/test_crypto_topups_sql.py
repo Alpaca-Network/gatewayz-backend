@@ -158,3 +158,29 @@ def test_public_roles_cannot_read_or_call(db, role):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 cur.execute(sql)
             cur.execute("ROLLBACK TO SAVEPOINT s")
+
+
+# ==================== payments row idempotency (20261129030000) ====================
+
+
+def _insert_crypto_payment(cur, user_id, request_id, method="crypto"):
+    cur.execute(
+        """
+        INSERT INTO public.payments (user_id, amount_usd, amount_cents, currency,
+                                     payment_method, status, metadata)
+        VALUES (%s, 5.00, 500, 'usd', %s, 'completed', %s::jsonb)
+        """,
+        (user_id, method, json.dumps({"credit_request_id": request_id})),
+    )
+
+
+def test_one_crypto_payments_row_per_claim(db):
+    with db.cursor() as cur:
+        user = _insert_user(cur)
+        request_id = str(uuid.uuid4())
+        _insert_crypto_payment(cur, user, request_id)
+        # Other payment methods are not constrained by the crypto index.
+        _insert_crypto_payment(cur, user, request_id, method="stripe")
+        _insert_crypto_payment(cur, user, str(uuid.uuid4()))
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            _insert_crypto_payment(cur, user, request_id)

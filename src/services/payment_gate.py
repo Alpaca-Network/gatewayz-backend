@@ -72,6 +72,24 @@ def _payment_amount_usd(payment: dict) -> float:
         return 0.0
 
 
+def _as_float(value: object) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def spendable_balance_usd(user: dict) -> float:
+    """The user's spendable balance in dollars, as ``GET /user/balance`` shows it.
+
+    Credits live in ``users.subscription_allowance`` (monthly, resets) and
+    ``users.purchased_credits`` (one-time, never expire). The legacy
+    ``users.credits`` column was dropped (migration 20260417000000), so reading
+    it always gave 0 and every admin grant or coupon balance was ignored.
+    """
+    return _as_float(user.get("subscription_allowance")) + _as_float(user.get("purchased_credits"))
+
+
 def has_payment_signal(user: dict) -> tuple[bool, str]:
     """Whether ``user`` has demonstrated they are a real, paying account.
 
@@ -101,12 +119,9 @@ def has_payment_signal(user: dict) -> tuple[bool, str]:
 
     # 2. A non-zero credit balance covers admin grants, coupons and partner
     #    trials -- all of which are human-gated already.
-    try:
-        credits = float(user.get("credits") or 0)
-        if credits > 0:
-            return True, f"credit_balance=${credits:.2f}"
-    except (TypeError, ValueError):
-        pass
+    credits = spendable_balance_usd(user)
+    if credits > 0:
+        return True, f"credit_balance=${credits:.2f}"
 
     return False, "no_payment_signal"
 
