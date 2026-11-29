@@ -1380,11 +1380,13 @@
       "https://akashml.com (Akash Network - decentralized AI inference)",
       "https://developers.cloudflare.com/workers-ai/platform/pricing/ (Cloudflare Workers AI - neuron-based pricing)",
       "https://nosana.com (Nosana - distributed GPU computing network)",
-      "https://opencode.ai/docs/zen (OpenCode Zen published per-1M prices, read 2026-11-25)"
+      "https://opencode.ai/docs/zen (OpenCode Zen published per-1M prices, read 2026-11-25)",
+      "https://docs.x.ai/developers/pricing (xAI official per-1M prices, read 2026-11-28)"
     ],
     "currency": "USD",
     "units": "per 1M tokens (unless specified otherwise)",
     "provider_notes": {
+      "xai": "grok-3 was retired by xAI on 2026-05-15 and is served by grok-4.3 at grok-4.3 rates: $1.25 input / $2.50 output per 1M (https://docs.x.ai/developers/migration/may-15-retirement, read 2026-11-28; prompts >= 200k tokens bill at $2.50 / $5.00, https://docs.x.ai/developers/pricing). grok-4, grok-4-fast, grok-3-mini, grok-3-mini-beta and grok-code-fast-1 are not priced on any official xAI page as of 2026-11-28 and still carry the old 5/15 placeholder until confirmed.",
       "opencode": "OpenCode Zen published prices (https://opencode.ai/docs/zen, read 2026-11-25), per 1M tokens, base context tier. Time-limited promo discounts (Gemini 4 Carbon/Argon, Gemini 3.6-3.8 Flash, DeepSeek V4.1 Flash, GLM 5.3, Mistral Large 4) are deliberately NOT applied: they are the undiscounted list price so billing never drops below cost when a promo ends."
     }
   },
@@ -1422,8 +1424,8 @@
       "image": "0"
     },
     "grok-3": {
-      "prompt": "5",
-      "completion": "15",
+      "prompt": "1.25",
+      "completion": "2.50",
       "request": "0",
       "image": "0"
     },

@@ -315,8 +315,8 @@ def fetch_models_from_xai():
                 "output_modalities": ["text"],
             },
             "pricing": {
-                "prompt": "3",
-                "completion": "15",
+                "prompt": "1.25",  # served by grok-4.3 since 2026-05-15 (xAI docs)
+                "completion": "2.50",
                 "request": "0",
                 "image": "0",
             },
