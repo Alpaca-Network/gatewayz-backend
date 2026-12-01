@@ -82,3 +82,29 @@ also clears the legacy key) when its alert goes out; the alert lists the keys.
   the threshold absorbs them.
 - Requests whose model could not be resolved are not written to
   `chat_completion_requests`; their spend also counts toward the gap.
+
+## Provider accounts out of credit
+
+When an upstream provider refuses a request because the Gatewayz account with it
+is out of credit or over its spend limit (`is_provider_budget_error`, any reason
+in `PROVIDER_BUDGET_REASONS`), `src/services/provider_budget_alerts.py`:
+
+- records the event in `provider_budget_events` (provider, reason, first/last
+  seen, occurrences, one model id) off the request path;
+- sends a `provider_out_of_credit` alert through this alert channel
+  (`SPEND_GUARD_ALERT` log line, Sentry, email to `SPEND_GUARD_ALERT_EMAIL`),
+  once per provider per hour via `spend_guard_claim_alert`. If
+  `SPEND_GUARD_ALERT_EMAIL` is unset, the email goes to the ops recipients
+  instead (`OPS_ALERT_EMAIL`, else active admin staff).
+
+The caller gets a terminal 402 whose `error.action` is
+`{"type": "notify_admins", "endpoint": "/v1/support/topup-request", "method": "POST"}`
+(OpenAI and Anthropic envelopes, and the mid-stream SSE error).
+
+| Endpoint | Auth | What it does |
+|---|---|---|
+| `POST /v1/support/topup-request` | user API key | Body `{provider?, model?, message? (<=500)}`. Emails `SPEND_GUARD_ALERT_EMAIL` (reply-to the user). 1 per user per provider per hour, 10 per user per day (`claim_provider_topup_request`). Returns `{"success": true, "notified": bool}` |
+| `GET /admin/provider-outages` | admin | Open outages in the last `window_hours` (default 24), grouped by provider |
+| `POST /admin/provider-outages/{provider}/clear` | admin | After a top-up: marks the provider's rows cleared and re-arms its alert |
+
+Migration: `20261201140000_provider_outages_topup_requests.sql`.

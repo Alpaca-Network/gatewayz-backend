@@ -350,11 +350,15 @@ def create_error_sse_chunk(
     model: str = None,
     status: int = 500,
     request_id: str = None,
+    action: dict | None = None,
 ) -> str:
     """Create an SSE error chunk with SDK-compatible fields.
 
     Produces a format that OpenAI-compatible SDKs can parse:
     ``{"error": {"message", "type", "code", "status", ...}}``
+
+    ``action`` is an optional machine-readable next step (see
+    ``src.utils.errors.provider_budget_action``); SDKs ignore it.
     """
     error_data: dict = {
         "error": {
@@ -370,6 +374,8 @@ def create_error_sse_chunk(
         error_data["error"]["model"] = model
     if request_id:
         error_data["error"]["request_id"] = request_id
+    if action:
+        error_data["error"]["action"] = action
     return f"data: {json.dumps(error_data)}\n\n"
 
 

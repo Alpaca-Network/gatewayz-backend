@@ -22,6 +22,7 @@ from typing import Any
 from src.services.anthropic_messages.errors import (
     NON_FATAL_STREAM_ERROR_TYPES,
     STREAM_ERROR_TYPE_MAP,
+    known_action,
     safe_error_message,
 )
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
@@ -93,8 +94,14 @@ _MID_STREAM_FAILURE = (
 )
 
 
-def _error_event(error_type: str, message: str) -> str:
-    return sse("error", {"type": "error", "error": {"type": error_type, "message": message}})
+def _error_event(error_type: str, message: str, action: Any = None) -> str:
+    error: dict[str, Any] = {"type": error_type, "message": message}
+    action_hint = known_action(action)
+    if action_hint:
+        # Our own hint (notify_admins when our provider account is out of
+        # credit), rebuilt rather than echoed. Anthropic SDKs ignore it.
+        error["action"] = action_hint
+    return sse("error", {"type": "error", "error": error})
 
 
 class _ContentBlocks:
@@ -199,6 +206,7 @@ async def translate_stream_events(openai_stream, model: str, message_id: str):
                 yield _error_event(
                     STREAM_ERROR_TYPE_MAP.get(err.get("type"), "api_error"),
                     safe_error_message(err.get("message")),
+                    err.get("action"),
                 )
                 await _aclose_stream(openai_stream)
                 return
@@ -397,6 +405,7 @@ async def _relay(items, model: str):
                 yield _error_event(
                     STREAM_ERROR_TYPE_MAP.get(err.get("type"), "api_error"),
                     safe_error_message(err.get("message")),
+                    err.get("action"),
                 )
                 finished = True
         elif kind == _FAILED and not finished:
