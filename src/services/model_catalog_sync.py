@@ -174,6 +174,39 @@ def extract_pricing(model: dict[str, Any]) -> dict[str, Decimal | None]:
     }
 
 
+# Unambiguous names providers use for a model's maximum OUTPUT tokens in their
+# /models listings (Groq and OpenAI-compatible hosts: max_completion_tokens).
+# A bare "max_tokens" is left out on purpose: some listings use it for the
+# context window.
+_OUTPUT_LIMIT_KEYS = ("max_completion_tokens", "max_output_tokens", "max_output_length")
+
+
+def _reported_output_limit(model: dict[str, Any]) -> int | None:
+    """The max output tokens the provider itself reported for this model, if any.
+
+    Looks at the normalized model, OpenRouter's ``top_provider`` and the raw
+    provider entry every normalizer keeps (``raw_<gateway>``), so a provider
+    that reports a limit is captured even when its normalizer does not map it.
+    """
+    sources: list[Any] = [model, model.get("top_provider")]
+    gateway = model.get("source_gateway") or model.get("provider_slug")
+    if gateway:
+        raw = model.get(f"raw_{str(gateway).replace('-', '_')}")
+        sources.extend([raw, raw.get("top_provider") if isinstance(raw, dict) else None])
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in _OUTPUT_LIMIT_KEYS:
+            value = source.get(key)
+            try:
+                limit = int(value) if value is not None and not isinstance(value, bool) else 0
+            except (TypeError, ValueError):
+                limit = 0
+            if limit > 0:
+                return limit
+    return None
+
+
 def extract_capabilities(model: dict[str, Any]) -> dict[str, bool]:
     """Extract capability flags from normalized model.
 
@@ -268,11 +301,14 @@ def extract_capabilities(model: dict[str, Any]) -> dict[str, bool]:
         model.get("max_output_tokens")
         or model.get("context_length_output")
         or (metadata.get("max_output_tokens") if isinstance(metadata, dict) else None)
+        or _reported_output_limit(model)
     )
     if max_output_tokens is not None:
         try:
             max_output_tokens = int(max_output_tokens)
         except (TypeError, ValueError):
+            max_output_tokens = None
+        if max_output_tokens is not None and max_output_tokens <= 0:
             max_output_tokens = None
 
     # --- latency_tier ---
@@ -500,6 +536,13 @@ def transform_normalized_model_to_db_schema(
         }
         if pricing_raw:
             metadata["pricing_raw"] = pricing_raw
+
+        # The provider's own max output for THIS (provider, model). Kept apart
+        # from the max_output_tokens column, which also holds seeded family
+        # guesses (20260401000008); only this value is trusted to clamp a
+        # request's max_tokens (src/services/output_token_limits.py).
+        if capabilities["max_output_tokens"] is not None:
+            metadata["max_output_tokens_reported"] = capabilities["max_output_tokens"]
 
         # NOTE: Both provider_model_id and model_name were extracted at the beginning of this function
         # - provider_model_id (lines 201-209): Provider's UNIQUE API identifier

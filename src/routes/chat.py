@@ -38,6 +38,7 @@ from src.services.billing.credit_precheck import cache_write_multiplier, input_t
 from src.services.discount_credits.billing import release_for_request_async
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
 from src.services.key_purpose import enforce_no_routing_alias, is_validator_key
+from src.services.output_token_limits import clamp_request_max_tokens
 from src.services.passive_health_monitor import capture_model_health
 from src.services.prometheus_metrics import record_free_model_usage
 from src.utils.errors import APIExceptions
@@ -789,6 +790,11 @@ async def chat_completions(
                     rate_limit_headers=get_rate_limit_headers(rl_pre),
                 )
             concurrency_slot_held = should_release_concurrency
+
+        # Clamp max_tokens to the model's known output limit BEFORE the spend
+        # cap and the credit pre-check, so both price the request that will be
+        # sent (Claude Code asks for 32k+ on models that allow 16k).
+        clamp_request_max_tokens(req)
 
         # Per-key dollar spending cap, BEFORE the balance check: the request is
         # refused (402) once the key has spent its cap, and max_tokens shrinks to

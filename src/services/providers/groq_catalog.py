@@ -57,7 +57,22 @@ def normalize_groq_model(groq_model: dict) -> dict:
     metadata = groq_model.get("metadata") or {}
     hugging_face_id = metadata.get("huggingface_repo")
 
-    context_length = metadata.get("context_length") or groq_model.get("context_length") or 0
+    # Groq's /openai/v1/models reports context_window and max_completion_tokens
+    # (e.g. qwen/qwen3.8-27b: 131072 / 16384). max_tokens above the latter is a
+    # 400 upstream, so keep it as the model's max_output_tokens.
+    context_length = (
+        metadata.get("context_length")
+        or groq_model.get("context_length")
+        or groq_model.get("context_window")
+        or 0
+    )
+    max_output_tokens = None
+    raw_max_output = groq_model.get("max_completion_tokens")
+    if raw_max_output is not None and not isinstance(raw_max_output, bool):
+        try:
+            max_output_tokens = int(raw_max_output) if int(raw_max_output) > 0 else None
+        except (TypeError, ValueError):
+            max_output_tokens = None
 
     # Extract pricing information from API response
     pricing_info = groq_model.get("pricing") or {}
@@ -121,6 +136,7 @@ def normalize_groq_model(groq_model: dict) -> dict:
         "created": groq_model.get("created"),
         "description": description,
         "context_length": context_length,
+        "max_output_tokens": max_output_tokens,
         "architecture": architecture,
         "pricing": pricing,
         "per_request_limits": None,

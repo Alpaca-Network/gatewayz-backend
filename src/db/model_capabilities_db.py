@@ -33,6 +33,8 @@ def get_all_model_capability_flags() -> list[dict[str, Any]]:
         List of dicts with keys:
             provider_model_id, model_name, max_output_tokens,
             has_json_mode, is_reasoning, is_free, latency_tier,
+            context_length, reported_max_output (the provider's own max
+            output, metadata.max_output_tokens_reported),
             providers ({"slug": ...} — the serving provider, used to keep
             models of a disabled provider out of the free set)
     """
@@ -55,7 +57,8 @@ def get_all_model_capability_flags() -> list[dict[str, Any]]:
                 client.table("models")
                 .select(
                     "provider_model_id, model_name, max_output_tokens, "
-                    "has_json_mode, is_reasoning, is_free, latency_tier, "
+                    "has_json_mode, is_reasoning, is_free, latency_tier, context_length, "
+                    "reported_max_output:metadata->max_output_tokens_reported, "
                     "providers(slug)"
                 )
                 .eq("is_active", True)

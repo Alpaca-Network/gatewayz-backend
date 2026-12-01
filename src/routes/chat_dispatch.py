@@ -27,6 +27,7 @@ from src.handlers.provider_registry import PROVIDER_ROUTING  # noqa: F401
 from src.routes.chat_helpers import _to_thread  # noqa: F401
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
 from src.services.model_transformations import transform_model_id  # noqa: F401
+from src.services.output_token_limits import clamp_output_tokens
 from src.services.pricing import calculate_cost_async  # noqa: F401
 from src.services.prometheus_metrics import (  # noqa: F401
     get_trace_exemplar,
@@ -45,6 +46,7 @@ from src.services.provider_failover import (  # noqa: F401
 from src.utils.ai_tracing import AIRequestType, AITracer  # noqa: F401
 from src.utils.rate_limit_headers import get_rate_limit_headers  # noqa: F401
 from src.utils.sentry_context import capture_provider_error  # noqa: F401
+from src.utils.token_estimator import estimate_request_input_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +266,13 @@ async def dispatch_streaming(
                 {**optional, "_gatewayz_billing_ref": _billing_ref}
                 if attempt_provider == "community"
                 else optional
+            )
+            # Keep max_tokens within this provider's output limit for the model.
+            call_kwargs = clamp_output_tokens(
+                attempt_provider,
+                request_model,
+                call_kwargs,
+                estimate_request_input_tokens(messages),
             )
             try:
                 # Registry-based provider dispatch (replaces ~400 lines of if-elif chains)
@@ -618,6 +627,13 @@ async def dispatch_non_streaming(
                 {**optional, "_gatewayz_billing_ref": _billing_ref}
                 if attempt_provider == "community"
                 else optional
+            )
+            # Keep max_tokens within this provider's output limit for the model.
+            call_kwargs = clamp_output_tokens(
+                attempt_provider,
+                request_model,
+                call_kwargs,
+                estimate_request_input_tokens(messages),
             )
 
             try:

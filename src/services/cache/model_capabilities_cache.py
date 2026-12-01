@@ -104,6 +104,19 @@ _FREE_MODELS_FALLBACK = {
 # provider_model_id (lowercase) → max_output_tokens
 _max_tokens: dict[str, int] = {}
 
+# (provider slug, provider_model_id without the "<slug>/" prefix), lowercase →
+# the max output tokens the PROVIDER reported (metadata.max_output_tokens_reported).
+# Unlike _max_tokens this never holds a seeded family guess, so it is safe to
+# clamp a request's max_tokens with it.
+_provider_output_limits: dict[tuple[str, str], int] = {}
+
+# Same key → the row's context_length (only used together with a reported limit).
+_provider_context_lengths: dict[tuple[str, str], int] = {}
+
+# provider_model_id (no provider prefix, lowercase) → {provider slug → reported
+# max output, or None when that provider did not report one}. Enabled providers only.
+_model_provider_output_limits: dict[str, dict[str, int | None]] = {}
+
 # provider_model_id (lowercase) → True for models with json mode
 _has_json_mode: set[str] = set()
 
@@ -170,6 +183,48 @@ def _provider_enabled_for_row(row: dict) -> bool:
         return True
 
 
+def _positive_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def strip_provider_prefix(model_id: str, provider: str) -> str:
+    """Lowercase ``model_id`` without a leading ``"<provider>/"`` (catalog ids
+    such as ``groq/qwen/qwen3.8-27b`` are sent upstream as ``qwen/qwen3.8-27b``)."""
+    key = (model_id or "").strip().lower()
+    prefix = f"{(provider or '').strip().lower()}/"
+    return key[len(prefix) :] if prefix != "/" and key.startswith(prefix) else key
+
+
+def _collect_output_limit(
+    row: dict,
+    limits: dict[tuple[str, str], int],
+    contexts: dict[tuple[str, str], int],
+    by_model: dict[str, dict[str, int | None]],
+) -> None:
+    """Record one row's provider-reported output limit (and context length)."""
+    slug = _row_provider_slug(row)
+    model_id = row.get("provider_model_id") or ""
+    if not slug or not model_id or not _provider_enabled_for_row(row):
+        return
+    key = strip_provider_prefix(model_id, slug)
+    limit = _positive_int(row.get("reported_max_output"))
+    providers = by_model.setdefault(key, {})
+    if limit is not None:
+        limits[(slug, key)] = limit
+        providers[slug] = limit
+        context = _positive_int(row.get("context_length"))
+        if context is not None:
+            contexts[(slug, key)] = context
+    else:
+        providers.setdefault(slug, None)
+
+
 # ── Public loaders ────────────────────────────────────────────────────────────
 
 
@@ -185,6 +240,7 @@ def load_model_capabilities_cache(force: bool = False) -> None:
     """
     global _max_tokens, _has_json_mode, _is_reasoning, _free_models, _servable_free_models
     global _free_model_providers
+    global _provider_output_limits, _provider_context_lengths, _model_provider_output_limits
     global _latency_tier, _quality_priors, _cache_loaded, _cache_loaded_at
 
     now = time.monotonic()
@@ -212,8 +268,14 @@ def load_model_capabilities_cache(force: bool = False) -> None:
         new_free_models: set[str] = set()
         new_free_providers: dict[str, set[str]] = {}
         new_latency_tier: dict[str, int] = {}
+        new_provider_limits: dict[tuple[str, str], int] = {}
+        new_provider_contexts: dict[tuple[str, str], int] = {}
+        new_model_provider_limits: dict[str, dict[str, int | None]] = {}
 
         for row in capability_rows:
+            _collect_output_limit(
+                row, new_provider_limits, new_provider_contexts, new_model_provider_limits
+            )
             model_id = (row.get("provider_model_id") or row.get("model_name") or "").lower()
             if not model_id:
                 continue
@@ -264,6 +326,9 @@ def load_model_capabilities_cache(force: bool = False) -> None:
             _free_models = new_free_models if new_free_models else _FREE_MODELS_FALLBACK.copy()
             _free_model_providers = new_free_providers
             _servable_free_models = new_free_models
+            _provider_output_limits = new_provider_limits
+            _provider_context_lengths = new_provider_contexts
+            _model_provider_output_limits = new_model_provider_limits
             _latency_tier = new_latency_tier
             _quality_priors = new_quality_priors
             _cache_loaded = True
@@ -390,6 +455,48 @@ def get_max_output_tokens(model_id: str, default: int = _DEFAULT_MAX_TOKENS) -> 
             return tokens
 
     return default
+
+
+def get_provider_output_limit(provider: str, model_id: str) -> int | None:
+    """The max output tokens ``provider`` reported for ``model_id``, or None.
+
+    None means unknown: callers must not clamp on it. Never falls back to the
+    family guesses in _MAX_TOKENS_FALLBACK or the seeded max_output_tokens column.
+    """
+    if not provider or not model_id:
+        return None
+    _ensure_loaded()
+    slug = provider.strip().lower()
+    return _provider_output_limits.get((slug, strip_provider_prefix(model_id, slug)))
+
+
+def get_provider_context_length(provider: str, model_id: str) -> int | None:
+    """The context length of a (provider, model) that has a reported output limit."""
+    if not provider or not model_id:
+        return None
+    _ensure_loaded()
+    slug = provider.strip().lower()
+    return _provider_context_lengths.get((slug, strip_provider_prefix(model_id, slug)))
+
+
+def get_model_provider_output_limits(model_id: str) -> dict[str, int | None]:
+    """{provider slug: reported max output or None} for every enabled provider
+    whose catalog lists ``model_id`` (empty when the model is not cataloged).
+
+    A ``"<slug>/model"`` id that names one of those providers narrows the result
+    to that provider.
+    """
+    if not model_id:
+        return {}
+    _ensure_loaded()
+    key = model_id.strip().lower()
+    if key in _model_provider_output_limits:
+        return dict(_model_provider_output_limits[key])
+    slug, _, rest = key.partition("/")
+    providers = _model_provider_output_limits.get(rest) if rest else None
+    if providers and slug in providers:
+        return {slug: providers[slug]}
+    return {}
 
 
 def get_free_models() -> set[str]:
