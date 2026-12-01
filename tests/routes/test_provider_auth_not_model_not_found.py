@@ -382,10 +382,8 @@ async def test_chat_completions_stream_is_503_not_model_not_found(provider):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", sorted(AUTH_ERRORS))
 async def test_anonymous_non_stream_is_503_not_model_not_found(provider, _no_real_alerts):
-    import src.routes.chat_dispatch as dispatch
-
     failures = {provider: AUTH_ERRORS[provider](), "openrouter": _fallback_404()}
-    with patch.object(dispatch, "PROVIDER_ROUTING", _routing(failures)):
+    with patch("src.routes.chat_dispatch.PROVIDER_ROUTING", _routing(failures)):
         with pytest.raises(HTTPException) as caught:
             await dispatch_non_streaming(**_dispatch_kwargs(MODELS[provider], anonymous=True))
 
@@ -562,6 +560,7 @@ def real_reporter():
     """The real report function, with delivery captured instead of run."""
     submitted = []
     auth_alerts._alerted_at.clear()
+
     def capture(fn, *args):
         submitted.append((fn, args))
 

@@ -77,11 +77,9 @@ def _deliver(provider: str, model: str | None) -> bool:
             lines=[
                 f"Provider: {provider}",
                 f"Model: {model or 'unknown'}",
-                "The provider answered 401/403 to our platform key (revoked, rotated "
-                "or expired). Every request it serves fails over or gets a 503 "
-                "provider_unavailable until the key is replaced.",
-                "Fix: set a valid key for this provider in the deployment env, then "
-                "redeploy.",
+                "The provider answered 401/403 to our platform key (revoked, rotated or expired).",
+                "Its requests fail over or get a 503 provider_unavailable until it is replaced.",
+                "Fix: set a valid key for this provider in the deployment env, then redeploy.",
             ],
             details={"provider": provider, "model": model},
             cooldown_s=PROVIDER_AUTH_ALERT_COOLDOWN_SECONDS,
