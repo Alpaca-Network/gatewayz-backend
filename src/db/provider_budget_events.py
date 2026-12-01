@@ -124,7 +124,7 @@ def list_recent_budget_events(within_hours: int = 24) -> list[dict[str, Any]]:
     return list(result.data or [])
 
 
-# list_open_outages reads cleared_at as well (migration 20261201140000).
+# list_open_outages reads cleared_at as well (migration 20261201150000).
 _OUTAGE_COLUMNS = (
     "provider, reason, first_seen_at, last_seen_at, occurrences, sample_model, cleared_at"
 )

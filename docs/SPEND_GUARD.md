@@ -180,4 +180,4 @@ The caller gets a terminal 402 whose `error.action` is
 | `GET /admin/provider-outages` | admin | Open outages in the last `window_hours` (default 24), grouped by provider |
 | `POST /admin/provider-outages/{provider}/clear` | admin | After a top-up: marks the provider's rows cleared and re-arms its alert |
 
-Migration: `20261201140000_provider_outages_topup_requests.sql`.
+Migration: `20261201150000_provider_outages_topup_requests.sql`.
