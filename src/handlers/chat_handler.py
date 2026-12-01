@@ -944,7 +944,6 @@ class ChatInferenceHandler:
             # NOT the user's — show a friendly message, never leak the upstream key/URL,
             # and fire a distinct Sentry alert so the team is notified to top up.
             from src.utils.errors import (
-                PROVIDER_CAPACITY_MESSAGE,
                 is_provider_budget_error,
                 sanitize_provider_error_for_user,
             )
@@ -1007,11 +1006,11 @@ class ChatInferenceHandler:
                 # Same family as #2292, which moved an exhausted request cap
                 # from 429 to 402 for the identical reason: could retrying ever
                 # help? If not, the status must not invite it.
-                error_response = DetailedErrorFactory.provider_error(
+                # Carries error.action -> POST /v1/support/topup-request, so a
+                # client can let the user ping the team.
+                error_response = DetailedErrorFactory.provider_out_of_credit(
                     provider=provider_name,
                     model=model_id,
-                    provider_message=PROVIDER_CAPACITY_MESSAGE,
-                    status_code=402,
                     request_id=self.request_id,
                 )
                 raise HTTPException(

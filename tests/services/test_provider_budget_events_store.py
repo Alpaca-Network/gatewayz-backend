@@ -103,7 +103,9 @@ class TestWrite:
         import src.services.provider_budget_alerts as alerts
 
         calls: dict = {}
-        with _with_client(calls):
+        # The admin alert after the write has its own tests (test_provider_out_of_credit);
+        # keep its dedupe RPC out of the call this test inspects.
+        with _with_client(calls), patch.object(alerts, "alert_out_of_credit"):
             alerts._flush("anthropic", "credit_balance_low", "claude-sonnet-5", 1)
         assert calls["rpc"][1]["p_stale_after_hours"] == alerts.DEFAULT_WINDOW_HOURS
 

@@ -20,7 +20,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from src.schemas.errors import ErrorResponse
-from src.utils.errors import DetailedErrorFactory
+from src.utils.errors import PROVIDER_CAPACITY_DETAIL_RE, DetailedErrorFactory
 
 # Placeholder used when an HTTPException carried no detail of its own.
 _NO_DETAIL = "An error occurred"
@@ -151,6 +151,16 @@ def _map_http_exception_to_detailed_error(
         )
 
     elif status_code == 402:
+        # Our provider account is out of credit (map_provider_error's 402 arm).
+        # Not the caller's balance: answer with the provider-budget envelope and
+        # its notify_admins hint instead of "insufficient credits".
+        capacity = PROVIDER_CAPACITY_DETAIL_RE.match(detail)
+        if capacity:
+            return DetailedErrorFactory.provider_out_of_credit(
+                provider=capacity.group("provider"),
+                model=capacity.group("model"),
+                request_id=request_id,
+            )
         # Payment required - insufficient credits
         # SECURITY: Do not extract or expose credit amounts in the response.
         # The factory now produces sanitized messages without dollar amounts.

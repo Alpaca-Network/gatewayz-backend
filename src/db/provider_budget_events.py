@@ -122,3 +122,58 @@ def list_recent_budget_events(within_hours: int = 24) -> list[dict[str, Any]]:
         raise ProviderBudgetEventsUnavailable("Failed listing provider budget events") from e
 
     return list(result.data or [])
+
+
+# list_open_outages reads cleared_at as well (migration 20261201150000).
+_OUTAGE_COLUMNS = (
+    "provider, reason, first_seen_at, last_seen_at, occurrences, sample_model, cleared_at"
+)
+
+
+def list_open_outages(within_hours: int = 24) -> list[dict[str, Any]]:
+    """Open (not cleared) (provider, reason) rows seen within the window, newest first.
+
+    Raises ProviderBudgetEventsUnavailable on failure, like list_recent_budget_events:
+    an empty answer must mean "no outage", never "the query broke".
+    """
+    cutoff = (datetime.now(UTC) - timedelta(hours=within_hours)).isoformat()
+
+    def _op(client: Any) -> Any:
+        return (
+            client.table("provider_budget_events")
+            .select(_OUTAGE_COLUMNS)
+            .gte("last_seen_at", cutoff)
+            .is_("cleared_at", "null")
+            .order("last_seen_at", desc=True)
+            .execute()
+        )
+
+    try:
+        result = execute_with_retry(_op, operation_name="list provider outages")
+    except Exception as e:
+        _maybe_log_missing_table_hint(e)
+        logger.error("Error listing provider outages: %s", e, exc_info=True)
+        raise ProviderBudgetEventsUnavailable("Failed listing provider outages") from e
+
+    return list(result.data or [])
+
+
+def clear_outage(provider: str) -> int:
+    """Mark every open row of ``provider`` cleared and re-arm its admin alert.
+
+    Returns the number of rows cleared. Raises on failure (admin write path).
+    """
+
+    def _op(client: Any) -> Any:
+        return client.rpc("clear_provider_budget_events", {"p_provider": provider}).execute()
+
+    result = execute_with_retry(_op, operation_name="clear provider outage")
+    data = result.data
+    if isinstance(data, list):
+        data = data[0] if data else 0
+    if isinstance(data, dict):
+        data = next(iter(data.values()), 0)
+    try:
+        return int(data or 0)
+    except (TypeError, ValueError):
+        return 0

@@ -80,6 +80,13 @@ class _Pending:
 _pending: dict[tuple[str, str], _Pending] = {}
 _lock = threading.Lock()
 
+# Admin alert dedupe: one "provider_out_of_credit" alert per provider per hour. The
+# database claim (spend_guard_claim_alert) makes that hold across replicas; this
+# in-process map only saves the claim round trip on every flush of a running outage,
+# and keeps a database outage (where the claim fails open) from mailing once a minute.
+OUT_OF_CREDIT_ALERT_COOLDOWN_SECONDS = 3600
+_alerted_at: dict[str, float] = {}
+
 
 def _normalize_reason(reason: str | None) -> str:
     """Coerce anything outside the closed vocabulary to "unknown".
@@ -124,12 +131,6 @@ def _flush(provider: str, reason: str, sample_model: str | None, count: int) -> 
             sample_model,
             count,
         )
-        try:
-            from src.services.provider_alerting import alert_provider_budget_exhausted
-
-            alert_provider_budget_exhausted(provider, reason, sample_model)
-        except Exception:  # noqa: BLE001 - alerting must never break the flush
-            logger.warning("Provider budget ops alert failed", exc_info=True)
     except Exception as e:
         # Put the occurrences back so the next detection retries them instead of losing
         # the count to a transient Supabase failure. Also reset last_flush_at so the next
@@ -150,6 +151,80 @@ def _flush(provider: str, reason: str, sample_model: str | None, count: int) -> 
                 entry.last_flush_at = 0.0
         except Exception:  # pragma: no cover - defensive; a lock failure is unreachable
             logger.warning("Failed to re-queue provider budget event", exc_info=True)
+
+    # Tell the admins whether or not the durable write worked: an alert that depends on
+    # the table being reachable is the alert that goes missing.
+    alert_out_of_credit(provider, reason, sample_model, count)
+
+
+def alert_out_of_credit(
+    provider: str, reason: str, sample_model: str | None, occurrences: int = 1
+) -> bool:
+    """Admin alert "provider_out_of_credit", through the spend guard channel.
+
+    SPEND_GUARD_ALERT log line + Sentry + email to SPEND_GUARD_ALERT_EMAIL, deduped per
+    provider per hour (``spend_guard_claim_alert``). When SPEND_GUARD_ALERT_EMAIL is not
+    set, the email falls back to the ops alert recipients (OPS_ALERT_EMAIL or active
+    admin staff, ``src.services.provider_alerting``) so the team still hears about it.
+
+    Runs on the background writer, never on the request path. Never raises; returns
+    True when an alert went out (for tests).
+    """
+    try:
+        now = time.monotonic()
+        with _lock:
+            last = _alerted_at.get(provider)
+            if last is not None and (now - last) < OUT_OF_CREDIT_ALERT_COOLDOWN_SECONDS:
+                return False
+
+        from src.services.spend_guard import alerts as spend_alerts
+
+        model_text = sample_model or "unknown"
+        alert = spend_alerts.SpendAlert(
+            kind=spend_alerts.KIND_PROVIDER_OUT_OF_CREDIT,
+            subject=str(provider)[:128] or "unknown",
+            title=f"Provider account out of credit: {provider} ({reason})",
+            amount_usd=None,
+            lines=[
+                f"Provider: {provider}",
+                f"Reason: {reason}",
+                f"Model: {model_text}",
+                f"Failed requests in this batch: {occurrences}",
+                "Users get a 402 telling them the model is unavailable. Top up or raise "
+                "the limit on the provider account, then clear the flag: "
+                f"POST /admin/provider-outages/{provider}/clear",
+                "Current outages: GET /admin/provider-outages",
+            ],
+            details={
+                "provider": provider,
+                "reason": reason,
+                "model": sample_model,
+                "occurrences": occurrences,
+            },
+            cooldown_s=OUT_OF_CREDIT_ALERT_COOLDOWN_SECONDS,
+        )
+        result = spend_alerts.deliver(alert)
+        with _lock:
+            _alerted_at[provider] = now
+        if result.deduped:
+            return False
+        if result.email_error == "not_configured":
+            try:
+                from src.services.provider_alerting import alert_provider_budget_exhausted
+
+                alert_provider_budget_exhausted(provider, reason, sample_model)
+            except Exception:  # noqa: BLE001 - alerting must never break the flush
+                logger.warning("Provider budget ops alert fallback failed", exc_info=True)
+        return True
+    except Exception:  # noqa: BLE001 - alerting must never break the flush
+        logger.warning("Provider out-of-credit alert failed (provider=%s)", provider, exc_info=True)
+        return False
+
+
+def forget_alert(provider: str) -> None:
+    """Let the next failure for ``provider`` alert again on this replica (admin clear)."""
+    with _lock:
+        _alerted_at.pop(provider, None)
 
 
 def record_provider_budget_error(
@@ -257,3 +332,4 @@ def _reset_state_for_tests() -> None:
     throttling must not leak into each other."""
     with _lock:
         _pending.clear()
+        _alerted_at.clear()
