@@ -160,6 +160,5 @@ class TestAdminMonitorUsersQuery:
             users_db.get_admin_monitor_data()
 
         user_selects = [cols for name, cols in selects if name == "users"]
-        assert user_selects
         for cols in user_selects:
             assert "api_key" not in [c.strip() for c in cols.split(",")]

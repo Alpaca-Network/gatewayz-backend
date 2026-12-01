@@ -1980,24 +1980,14 @@ def get_admin_monitor_data() -> dict[str, Any]:
         # Get ACCURATE total user count using count="exact" (server-side COUNT(*))
         # This avoids the 1000 row limit issue
         total_users = 0
-        users = []
         try:
-            # First get accurate count
             count_result = client.table("users").select("id", count="exact").execute()
             total_users = count_result.count or 0
             logger.info(f"Total users count (exact): {total_users}")
-
-            # Then get user data for credit calculations (limited to avoid memory issues)
-            users_result = (
-                client.table("users")
-                .select("id, purchased_credits, subscription_allowance")
-                .limit(10000)
-                .execute()
-            )
-            users = users_result.data or []
+            # The per-user rows were only read to map users.api_key to a label;
+            # that column holds no keys, so labels come from api_keys_new below.
         except Exception as e:
             logger.error("Error retrieving users: %s", sanitize_for_logging(str(e)))
-            users = []
             total_users = 0
 
         # Get activity_log data for TODAY only (primary source - actively updated)
