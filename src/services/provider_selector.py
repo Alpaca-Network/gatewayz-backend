@@ -12,6 +12,8 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+from fastapi import HTTPException
+
 from src.services.multi_provider_registry import (
     get_registry,
 )
@@ -201,6 +203,10 @@ class ProviderSelector:
         # Try providers in order
         attempts = []
         last_error = None
+        # The HTTPExceptions the attempts raised, in order: the caller re-raises
+        # select_failover_error(...) of them so a fallback's "model not found"
+        # cannot replace the reason the primary failed.
+        attempt_errors: list[HTTPException] = []
 
         for i, provider in enumerate(providers_to_try):
             attempt_info = {
@@ -258,6 +264,8 @@ class ProviderSelector:
 
                 # Request failed with this provider
                 last_error = str(e)
+                if isinstance(e, HTTPException):
+                    attempt_errors.append(e)
                 attempt_info["success"] = False
                 attempt_info["error"] = last_error
                 attempts.append(attempt_info)
@@ -281,12 +289,15 @@ class ProviderSelector:
             f"All {len(attempts)} providers failed for {model_id}. Last error: {last_error}"
         )
 
+        from src.services.provider_failover import select_failover_error
+
         return {
             "success": False,
             "response": None,
             "provider": None,
             "error": f"All providers failed. Last error: {last_error}",
             "attempts": attempts,
+            "exception": select_failover_error(attempt_errors),
         }
 
     def get_model_providers(self, model_id: str) -> list[str] | None:

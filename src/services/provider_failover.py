@@ -118,6 +118,100 @@ class ProviderRejectedRequest(HTTPException):
     """
 
 
+class UpstreamCredentialRejected(HTTPException):
+    """map_provider_error's answer when the upstream rejected a credential (401/403).
+
+    Still a 401 for every existing caller; the subclass only lets the request
+    path tell "the provider refused the key" apart from any other 401 without
+    parsing the detail text.
+    """
+
+
+PROVIDER_CREDENTIALS_UNAVAILABLE_MESSAGE = (
+    "This model is temporarily unavailable: the upstream provider rejected Gatewayz's "
+    "credentials. The team has been alerted; please retry later or use a different model."
+)
+
+
+class ProviderCredentialsUnavailable(HTTPException):
+    """503 provider_unavailable: a provider rejected Gatewayz's OWN key.
+
+    Production 2026-12-01: Anthropic rejected our key with 401, failover moved
+    on to OpenRouter, OpenRouter answered 404 for the same id, and the caller
+    was told ``400 Model 'anthropic/claude-haiku-4-5-20251001' not found`` --
+    for a model that is in the catalog. This type is what the caller gets
+    instead, and what select_failover_error keeps when a later attempt only
+    says "not found".
+    """
+
+
+def provider_credentials_unavailable(provider: str, model: str) -> ProviderCredentialsUnavailable:
+    """The caller-facing 503 for a rejected platform key, plus the ops alert.
+
+    The alert is queued on a background thread (provider_auth_alerts); building
+    this exception never waits on it. Nothing from the upstream body is put in
+    the response or the alert: provider error bodies quote key fragments.
+    """
+    try:
+        from src.services.provider_auth_alerts import report_provider_auth_failed
+
+        report_provider_auth_failed(provider, model)
+    except Exception:  # noqa: BLE001 - alerting must never change the response
+        logger.warning("provider_auth_failed alert could not be queued", exc_info=True)
+    return ProviderCredentialsUnavailable(
+        status_code=503,
+        detail={
+            "error": {
+                "message": PROVIDER_CREDENTIALS_UNAVAILABLE_MESSAGE,
+                "type": "api_error",
+                "code": "provider_unavailable",
+                "status": 503,
+            }
+        },
+    )
+
+
+def is_model_not_found_error(exc: BaseException | None) -> bool:
+    """True for an attempt that failed only because the provider lacks the model id.
+
+    Covers map_provider_error's 404 and ChatHandler's 400 model_not_found
+    envelope (it turns an upstream 404 into a 400).
+    """
+    if not isinstance(exc, HTTPException):
+        return False
+    if exc.status_code == 404:
+        return True
+    detail = exc.detail
+    if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
+        code = str(detail["error"].get("code") or "").lower()
+        return code == "model_not_found"
+    return False
+
+
+def select_failover_error(errors: list[HTTPException]) -> HTTPException | None:
+    """The error to report once every provider attempt has failed.
+
+    The last attempt's error, unless it only says "model not found" while an
+    earlier provider failed for a different reason. The model passed the catalog
+    gates before any provider was tried, so a fallback that does not carry the
+    id says nothing about whether it exists. A rejected platform key wins over
+    other earlier failures because it is the one that needs a human.
+    """
+    errors = [e for e in errors if isinstance(e, HTTPException)]
+    if not errors:
+        return None
+    final = errors[-1]
+    if not is_model_not_found_error(final):
+        return final
+    earlier = [e for e in errors[:-1] if not is_model_not_found_error(e)]
+    if not earlier:
+        return final
+    for exc in earlier:
+        if isinstance(exc, ProviderCredentialsUnavailable):
+            return exc
+    return earlier[0]
+
+
 _OPENROUTER_SUFFIX_LOCKS = {"exacto", "free", "extended"}
 _OPENROUTER_ONLY_PREFIX_LOCKS = ("openrouter/",)  # Models that can ONLY use OpenRouter
 # Models that should try native provider first, then OpenRouter as fallback.
@@ -595,7 +689,7 @@ def _upstream_auth_exception(provider: str, model: str, raw: str) -> HTTPExcepti
     same expired key.
     """
     alert_provider_auth_failure(provider, model, (raw or "")[:500])
-    return HTTPException(status_code=401, detail=_upstream_auth_detail(provider))
+    return UpstreamCredentialRejected(status_code=401, detail=_upstream_auth_detail(provider))
 
 
 def map_provider_error(

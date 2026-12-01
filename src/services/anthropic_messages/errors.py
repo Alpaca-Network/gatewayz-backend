@@ -161,6 +161,10 @@ def anthropic_error_type(status_code: int, code: str | None) -> str:
     # don't invite SDK retries on it.
     if base == "overloaded_error" and code == "pricing_not_configured":
         return "api_error"
+    # Nor is a provider rejecting Gatewayz's own key (provider_unavailable):
+    # it lasts until the key is replaced, not until load drops.
+    if base == "overloaded_error" and code == "provider_unavailable":
+        return "api_error"
     return base
 
 

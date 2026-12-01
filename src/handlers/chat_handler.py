@@ -752,6 +752,21 @@ class ChatInferenceHandler:
         return False
 
     @staticmethod
+    def _platform_credential_rejected(mapped: Any, byok_token) -> bool:
+        """True when the upstream rejected Gatewayz's own key, not a BYOK key."""
+        from src.services.provider_failover import UpstreamCredentialRejected
+
+        if not isinstance(mapped, UpstreamCredentialRejected):
+            return False
+        if byok_token is None:
+            return True
+        from src.services.byok import byok_key_used
+
+        # A key was bound but the provider client read the platform key: the
+        # rejected credential is ours.
+        return not byok_key_used(byok_token)
+
+    @staticmethod
     def _unbind_byok(token) -> None:
         if token is None:
             return
@@ -892,11 +907,24 @@ class ChatInferenceHandler:
             # Surface upstream rate limits (e.g. OpenRouter free-tier 429) as a
             # retryable 429 with Retry-After instead of a generic 502 — otherwise
             # rate-limited models look "broken" in the model selector.
-            from src.services.provider_failover import map_provider_error
+            from src.services.provider_failover import (
+                map_provider_error,
+                provider_credentials_unavailable,
+            )
 
             # byok= keeps a user's own exhausted key out of the operator budget
             # record, for the same reason the capacity message is skipped below.
             mapped = map_provider_error(provider_name, model_id, e, byok=bool(byok_token))
+
+            # The provider rejected GATEWAYZ's key (revoked/rotated/expired):
+            # 503 provider_unavailable plus an ops alert. This used to fall to
+            # the generic 502 below, failover then tried a provider that does
+            # not carry the id, and the caller was told the model does not
+            # exist (production 2026-12-01). A customer's own BYOK key keeps
+            # the existing path: that one is theirs to fix.
+            if self._platform_credential_rejected(mapped, byok_token):
+                raise provider_credentials_unavailable(provider_name, model_id) from e
+
             if mapped.status_code == 429:
                 retry_after = None
                 if mapped.headers and "Retry-After" in mapped.headers:
@@ -1221,6 +1249,23 @@ class ChatInferenceHandler:
                 status_code=error_response.error.status,
                 detail=error_response.dict(exclude_none=True),
             )
+        except HTTPException:
+            raise
+        except Exception as e:
+            # Same rule as _call_provider: a rejected PLATFORM key is a 503
+            # provider_unavailable, never left for failover to turn into
+            # "model not found". Everything else propagates unchanged; the
+            # route maps it.
+            from src.services.provider_failover import (
+                _map_provider_error_impl,
+                provider_credentials_unavailable,
+            )
+
+            if self._platform_credential_rejected(
+                _map_provider_error_impl(provider_name, model_id, e), byok_token
+            ):
+                raise provider_credentials_unavailable(provider_name, model_id) from e
+            raise
         finally:
             # Clear the BYOK binding before yielding any chunks.
             self._unbind_byok(byok_token)
@@ -1625,6 +1670,14 @@ class ChatInferenceHandler:
                         status="failed",
                         error_message=error_msg,
                     )
+                    # Re-raise the attempt's own HTTPException (chosen so a
+                    # fallback's "model not found" cannot mask a rejected
+                    # platform key) instead of flattening it into text.
+                    from fastapi import HTTPException
+
+                    selected = result.get("exception")
+                    if isinstance(selected, HTTPException):
+                        raise selected
                     raise Exception(error_msg)
 
                 # Extract provider response

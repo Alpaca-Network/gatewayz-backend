@@ -35,6 +35,9 @@ KIND_UNBILLED = "unbilled_usage"
 # One of our provider accounts is out of credit / over its spend limit
 # (src/services/provider_budget_alerts.py). Subject = provider slug.
 KIND_PROVIDER_OUT_OF_CREDIT = "provider_out_of_credit"
+# A provider rejected Gatewayz's OWN API key (upstream 401/403: revoked, rotated,
+# expired). src/services/provider_auth_alerts.py. Subject = provider slug.
+KIND_PROVIDER_AUTH_FAILED = "provider_auth_failed"
 
 SUBJECT_PREFIX = "[Gatewayz spend guard]"
 
