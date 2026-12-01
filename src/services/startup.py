@@ -894,6 +894,16 @@ async def lifespan(app):
         logger.warning(f"Failed to start pricing drift monitor scheduler: {e}")
         # Don't fail startup if the drift monitor fails to start
 
+    # Start the spend guard: provider spend reconciliation and unbacked-usage
+    # alerts every SPEND_GUARD_INTERVAL_MINUTES (src/services/spend_guard/).
+    try:
+        from src.services.scheduled_sync import start_spend_guard_scheduler
+
+        start_spend_guard_scheduler()
+        logger.info("Spend guard service initialized")
+    except Exception as e:
+        logger.warning(f"Failed to start spend guard scheduler: {e}")
+
     # Start GPU utilization hourly rollup (gatewayz-backend#2263 #2264).
     # Backfills 7 days on first run once gpu_utilization_hourly exists; a
     # no-op (empty aggregates, nothing upserted) before that migration lands
@@ -1160,6 +1170,15 @@ async def lifespan(app):
         logger.info("Pricing drift monitor service stopped")
     except Exception as e:
         logger.warning(f"Pricing drift monitor shutdown warning: {e}")
+
+    # Stop the spend guard
+    try:
+        from src.services.scheduled_sync import stop_spend_guard_scheduler
+
+        stop_spend_guard_scheduler()
+        logger.info("Spend guard service stopped")
+    except Exception as e:
+        logger.warning(f"Spend guard shutdown warning: {e}")
 
     # Stop GPU utilization hourly rollup
     try:
