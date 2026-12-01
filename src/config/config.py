@@ -946,9 +946,42 @@ class Config:
     SPEND_GUARD_AUTO_SUSPEND: bool = os.environ.get(
         "SPEND_GUARD_AUTO_SUSPEND", "false"
     ).lower() in {"1", "true", "yes"}
-    # Provider admin credentials for the cost APIs (read-only reporting keys).
+    # Provider admin credentials for the cost APIs and, with the kill switch on,
+    # for disabling Gatewayz's own provider key.
     ANTHROPIC_ADMIN_KEY: str | None = os.environ.get("ANTHROPIC_ADMIN_KEY")
     OPENAI_ADMIN_KEY: str | None = os.environ.get("OPENAI_ADMIN_KEY")
+    # Kill switch (src/services/spend_guard/kill_switch.py): when a provider's
+    # measured gap exceeds SPEND_GUARD_KILL_GAP_USD (or its 24h spend exceeds
+    # its daily ceiling), disable Gatewayz's key at the provider and stop
+    # routing to it until an admin clears the stop. Off: alert only.
+    SPEND_GUARD_KILL_SWITCH: bool = os.environ.get("SPEND_GUARD_KILL_SWITCH", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    SPEND_GUARD_KILL_GAP_USD: float = float(os.environ.get("SPEND_GUARD_KILL_GAP_USD", "10"))
+    # After an admin clears a stop, the switch stays disarmed for this provider
+    # for this long (the 24h windows still hold the spend that tripped it).
+    SPEND_GUARD_KILL_REARM_HOURS: float = float(
+        os.environ.get("SPEND_GUARD_KILL_REARM_HOURS", "24")
+    )
+    # Which provider key to disable. Optional for Anthropic (matched by the
+    # key's partial hint otherwise); the OpenAI project id is required to act.
+    SPEND_GUARD_ANTHROPIC_KEY_ID: str | None = os.environ.get("SPEND_GUARD_ANTHROPIC_KEY_ID")
+    SPEND_GUARD_OPENAI_PROJECT_ID: str | None = os.environ.get("SPEND_GUARD_OPENAI_PROJECT_ID")
+    SPEND_GUARD_OPENAI_KEY_ID: str | None = os.environ.get("SPEND_GUARD_OPENAI_KEY_ID")
+    # Optional absolute ceilings on provider-reported spend over the last day
+    # (USD). Unset or 0: no ceiling.
+    SPEND_GUARD_DAILY_CEILING_ANTHROPIC_USD: float | None = (
+        float(os.environ["SPEND_GUARD_DAILY_CEILING_ANTHROPIC_USD"])
+        if os.environ.get("SPEND_GUARD_DAILY_CEILING_ANTHROPIC_USD")
+        else None
+    )
+    SPEND_GUARD_DAILY_CEILING_OPENAI_USD: float | None = (
+        float(os.environ["SPEND_GUARD_DAILY_CEILING_OPENAI_USD"])
+        if os.environ.get("SPEND_GUARD_DAILY_CEILING_OPENAI_USD")
+        else None
+    )
 
     # Admin Credit Grant Safety Controls
     # Maximum single credit grant amount in dollars (default $1000)

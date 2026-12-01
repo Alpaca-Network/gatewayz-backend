@@ -144,6 +144,10 @@ def resolve_provider(model: str) -> tuple[str, str, str]:
                 "message": f"Embeddings provider '{provider}' is not configured on this gateway.",
             },
         )
+    # Spend guard emergency stop: 503 provider_disabled while it is on.
+    from src.services.spend_guard.emergency_stop import ensure_provider_enabled
+
+    ensure_provider_enabled(provider)
     return provider, base_url, api_key
 
 

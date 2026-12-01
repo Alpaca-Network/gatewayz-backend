@@ -1,10 +1,15 @@
-"""GET /admin/spend-guard: latest spend reconciliation per provider and the
-accounts with the most usage not backed by paid money.
+"""Spend guard admin endpoints.
 
-Read-only. Snapshots come from ``spend_guard_state`` (written by the
-scheduled job on whichever replica ran last); ``?live=true`` recomputes the
-account view from the database now, without sending alerts or suspending
+GET /admin/spend-guard: latest spend reconciliation per provider, the
+provider emergency stops, and the accounts with the most usage not backed by
+paid money. Read-only. Snapshots come from ``spend_guard_state`` (written by
+the scheduled job on whichever replica ran last); ``?live=true`` recomputes
+the account view from the database now, without sending alerts or suspending
 anything. Never returns secrets: only whether each credential is set.
+
+POST /admin/spend-guard/provider-stops/{provider}/clear: lift the kill switch's
+emergency stop for a provider (after the provider key was rotated). The
+switch then stays disarmed for that provider for ``rearm_after_hours``.
 """
 
 from __future__ import annotations
@@ -14,7 +19,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request
+from pydantic import BaseModel, Field
 
 from src.config import Config
 from src.security.deps import require_admin_or_env_key
@@ -41,6 +47,18 @@ def _config_block() -> dict[str, Any]:
         "credentials": {
             "ANTHROPIC_ADMIN_KEY": bool(Config.ANTHROPIC_ADMIN_KEY),
             "OPENAI_ADMIN_KEY": bool(Config.OPENAI_ADMIN_KEY),
+        },
+        "kill_switch": {
+            "enabled": Config.SPEND_GUARD_KILL_SWITCH,
+            "gap_usd": Config.SPEND_GUARD_KILL_GAP_USD,
+            "rearm_hours": Config.SPEND_GUARD_KILL_REARM_HOURS,
+            "daily_ceiling_usd": {
+                "anthropic": Config.SPEND_GUARD_DAILY_CEILING_ANTHROPIC_USD,
+                "openai": Config.SPEND_GUARD_DAILY_CEILING_OPENAI_USD,
+            },
+            "anthropic_key_id_configured": bool(Config.SPEND_GUARD_ANTHROPIC_KEY_ID),
+            "openai_project_id_configured": bool(Config.SPEND_GUARD_OPENAI_PROJECT_ID),
+            "openai_key_id_configured": bool(Config.SPEND_GUARD_OPENAI_KEY_ID),
         },
     }
 
@@ -77,12 +95,18 @@ async def get_spend_guard(
 ) -> dict[str, Any]:
     from src.db import spend_guard as db
     from src.services.scheduled_sync import get_spend_guard_status
+    from src.services.spend_guard import emergency_stop
 
     try:
         states = await asyncio.to_thread(db.load_states)
     except Exception as e:  # noqa: BLE001
         logger.error("spend guard state read failed: %s", type(e).__name__)
         raise HTTPException(status_code=503, detail="Spend guard state unavailable")
+    try:
+        stops: list[dict[str, Any]] | None = await asyncio.to_thread(db.list_provider_stops)
+    except Exception as e:  # noqa: BLE001
+        logger.error("spend guard provider stop read failed: %s", type(e).__name__)
+        stops = None
 
     providers = []
     for scope, state in sorted(states.items()):
@@ -113,6 +137,67 @@ async def get_spend_guard(
             "providers": providers,
             "unverifiable_providers": unverifiable,
             "accounts": accounts,
-            "this_replica": get_spend_guard_status(),
+            "provider_stops": stops,
+            "this_replica": {
+                **get_spend_guard_status(),
+                "emergency_stop": emergency_stop.snapshot(),
+            },
+        },
+    }
+
+
+class ClearStopRequest(BaseModel):
+    rearm_after_hours: float | None = Field(
+        None,
+        ge=0,
+        le=24 * 30,
+        description="Keep the kill switch disarmed for this provider this long "
+        "(default SPEND_GUARD_KILL_REARM_HOURS).",
+    )
+
+
+@router.post("/admin/spend-guard/provider-stops/{provider}/clear", tags=["admin"])
+async def clear_provider_stop(
+    request: Request,
+    provider: str = Path(..., pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$"),
+    body: ClearStopRequest | None = Body(None),
+    admin_user: dict[str, Any] = Depends(require_admin_or_env_key),
+) -> dict[str, Any]:
+    """Lift the emergency stop for ``provider``. Rotate the provider key first."""
+    from src.db import spend_guard as db
+    from src.db.audit import record_audit
+    from src.services.spend_guard import emergency_stop
+
+    hours = body.rearm_after_hours if body and body.rearm_after_hours is not None else None
+    if hours is None:
+        hours = float(Config.SPEND_GUARD_KILL_REARM_HOURS)
+    actor = admin_user.get("email") or admin_user.get("id") or admin_user.get("auth") or "admin"
+    try:
+        cleared = await asyncio.to_thread(
+            db.clear_provider_stop, provider, f"admin:{actor}", int(hours * 3600)
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("spend guard provider stop clear failed: %s", type(e).__name__)
+        raise HTTPException(status_code=503, detail="Spend guard provider stops unavailable")
+    if not cleared:
+        raise HTTPException(status_code=404, detail="No active stop for this provider")
+
+    emergency_stop.mark_cleared(provider)
+    record_audit(
+        admin_user,
+        action="spend_guard.provider_stop_cleared",
+        target_type="provider",
+        target_id=provider,
+        request=request,
+        metadata={"rearm_after_hours": hours},
+    )
+    logger.warning("Spend guard: provider stop for %s cleared by an admin", provider)
+    return {
+        "success": True,
+        "data": {
+            "provider": provider,
+            "cleared": True,
+            "rearm_after_hours": hours,
+            "other_replicas_within_seconds": emergency_stop.REFRESH_SECONDS,
         },
     }

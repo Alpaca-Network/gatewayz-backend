@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from src.config import Config
-from src.services.spend_guard import alerts
+from src.services.spend_guard import alerts, kill_switch
 from src.services.spend_guard.detectors import (
     FINDING_ALERT,
     FINDING_ERROR,
@@ -141,6 +141,30 @@ def _save_state(scope: str, payload: dict[str, Any], now: datetime) -> None:
         logger.warning("Spend guard: could not save state %s: %s", scope, type(e).__name__)
 
 
+def _run_kill_switch(provider: str, triggers: list) -> kill_switch.KillOutcome | None:
+    if not triggers:
+        return None
+    try:
+        return kill_switch.act(provider, triggers)
+    except Exception as e:  # noqa: BLE001 - the alerts below still go out
+        logger.error("Spend guard: kill switch for %s crashed: %s", provider, type(e).__name__)
+        return kill_switch.KillOutcome(provider, "error", triggers)
+
+
+def _kill_note(kill: kill_switch.KillOutcome | None) -> str | None:
+    if kill is None:
+        return None
+    if kill.state == kill_switch.OUTCOME_DISARMED:
+        return kill_switch.switch_off_line()
+    if kill.state == kill_switch.OUTCOME_ENGAGED:
+        return "Kill switch FIRED: see the separate kill switch alert."
+    if kill.state == kill_switch.OUTCOME_ALREADY_ACTIVE:
+        return "Kill switch: the emergency stop for this provider is already on."
+    if kill.state == kill_switch.OUTCOME_REARM_HOLD:
+        return "Kill switch: not acting, an admin cleared the stop recently (re-arm hold)."
+    return "Kill switch: FAILED to run, check the logs and disable the key by hand."
+
+
 def run_provider_reconciliation(
     now: datetime, fetchers: list | None = None
 ) -> list[ProviderFinding]:
@@ -169,10 +193,24 @@ def run_provider_reconciliation(
         finding = reconcile_provider(report, recorded, markup, threshold)
         findings.append(finding)
 
+        triggers = kill_switch.evaluate_triggers(report, finding)
+        kill = _run_kill_switch(finding.provider, triggers)
+        finding.kill_switch = kill.state if kill else None
+        note = _kill_note(kill)
+
         if finding.status == FINDING_ALERT:
-            alerts.deliver(_provider_gap_alert(finding, threshold))
+            gap_alert = _provider_gap_alert(finding, threshold)
+            if note and any(t.kind == kill_switch.TRIGGER_GAP for t in triggers):
+                gap_alert.lines.append(note)
+            alerts.deliver(gap_alert)
         elif finding.status == FINDING_ERROR and report.status != FINDING_UNVERIFIABLE:
             alerts.deliver(_provider_error_alert(finding))
+        for trigger in triggers:
+            if trigger.kind == kill_switch.TRIGGER_CEILING:
+                ceiling_alert = kill_switch.ceiling_alert(trigger)
+                if note:
+                    ceiling_alert.lines.append(note)
+                alerts.deliver(ceiling_alert)
         _save_state(_state_scope(finding.provider), finding.to_dict(), now)
 
     # Providers with no cost API: listed as unverifiable, with what Gatewayz
@@ -274,6 +312,12 @@ def run_account_checks(now: datetime) -> tuple[list[AccountFinding], dict[str, i
     return findings, counts
 
 
+def emergency_stop_snapshot() -> list[str]:
+    from src.services.spend_guard import emergency_stop
+
+    return emergency_stop.snapshot()["stopped_providers"]
+
+
 def run_spend_guard_once(now: datetime | None = None) -> dict[str, Any]:
     """One full run. Returns a summary; ``ok`` is False whenever anything is
     wrong *or could not be checked* (an error), never only when it alerted."""
@@ -301,8 +345,10 @@ def run_spend_guard_once(now: datetime | None = None) -> dict[str, Any]:
     summary["provider_errors"] = sum(1 for s in statuses if s == FINDING_ERROR)
     summary["providers_verified_ok"] = sum(1 for s in statuses if s == FINDING_OK)
     summary["providers_unverifiable"] = sum(1 for s in statuses if s == FINDING_UNVERIFIABLE)
+    summary["provider_stops"] = sorted(emergency_stop_snapshot())
     summary["ok"] = (
         not summary["errors"]
+        and not summary["provider_stops"]
         and summary["provider_alerts"] == 0
         and summary["provider_errors"] == 0
         and summary.get("accounts_over_unbacked", 0) == 0

@@ -1839,28 +1839,50 @@ async def run_scheduled_spend_guard():
         )
 
 
+async def refresh_provider_stops():
+    """Reload the spend guard provider emergency stops into this replica's memory."""
+    from src.services.spend_guard.emergency_stop import refresh_from_db
+
+    await asyncio.to_thread(refresh_from_db)
+
+
 def start_spend_guard_scheduler():
-    """Start the spend guard APScheduler (app lifespan). First run after one minute."""
+    """Start the spend guard APScheduler (app lifespan). First run after one minute.
+
+    The provider emergency-stop reload (every 30 s, first run now) is scheduled
+    even with SPEND_GUARD_ENABLED=false, so a stop set earlier keeps holding.
+    """
     global _spend_guard_scheduler
 
-    if not Config.SPEND_GUARD_ENABLED:
-        logger.info("Spend guard DISABLED: SPEND_GUARD_ENABLED=false")
-        return
+    from src.services.spend_guard.emergency_stop import REFRESH_SECONDS
 
-    interval_minutes = max(1, int(Config.SPEND_GUARD_INTERVAL_MINUTES))
-    logger.info("Starting spend guard scheduler (interval: %s min)", interval_minutes)
     try:
         _spend_guard_scheduler = AsyncIOScheduler()
         _spend_guard_scheduler.add_job(
-            run_scheduled_spend_guard,
-            trigger=IntervalTrigger(minutes=interval_minutes),
-            id="spend_guard",
-            name="Spend Guard Job",
+            refresh_provider_stops,
+            trigger=IntervalTrigger(seconds=REFRESH_SECONDS),
+            id="spend_guard_provider_stops",
+            name="Spend Guard Provider Stops Reload",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
-            next_run_time=datetime.now(UTC) + timedelta(minutes=1),
+            next_run_time=datetime.now(UTC),
         )
+        if not Config.SPEND_GUARD_ENABLED:
+            logger.info("Spend guard DISABLED: SPEND_GUARD_ENABLED=false (stops still enforced)")
+        else:
+            interval_minutes = max(1, int(Config.SPEND_GUARD_INTERVAL_MINUTES))
+            logger.info("Starting spend guard scheduler (interval: %s min)", interval_minutes)
+            _spend_guard_scheduler.add_job(
+                run_scheduled_spend_guard,
+                trigger=IntervalTrigger(minutes=interval_minutes),
+                id="spend_guard",
+                name="Spend Guard Job",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                next_run_time=datetime.now(UTC) + timedelta(minutes=1),
+            )
         _spend_guard_scheduler.start()
         logger.info("✅ Spend guard scheduler started")
     except Exception as e:

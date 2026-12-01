@@ -16,14 +16,18 @@ For each account with usage in the last 24h:
 
 - ``usage`` = ledger charges + served requests with a cost and no matching
   charge + the unbilled part of balance-draining charges (all at billed price);
-- ``paid`` = lifetime settled payments (Stripe and crypto ``payments`` rows)
-  plus subscription allowance grants (written only after a paid invoice);
+- ``paid`` = lifetime settled payments (Stripe and crypto ``payments`` rows),
+  excluding rows described as ``Test...`` (written by automated tests).
+  Subscription allowance grants do not count: their ledger rows carry no
+  Stripe invoice id, so they cannot be tied to money received
+  (migration 20261201130000);
 - ``cover`` = max(0, paid - lifetime usage before the window): paid money not
   already used up before the window;
 - ``unbacked`` = max(0, usage - cover).
 
-So trial, bonus, coupon and admin-granted credit, and anything served without
-a charge, count as unbacked; usage paid for with money does not.
+So trial, bonus, coupon, admin-granted and subscription-allowance credit, and
+anything served without a charge, count as unbacked; usage paid for with money
+does not.
 """
 
 from __future__ import annotations
@@ -69,6 +73,9 @@ class ProviderFinding:
     data_refreshed_at: str | None = None
     windows: list[WindowFinding] = field(default_factory=list)
     gatewayz_billed_24h_usd: float | None = None
+    provider_day_usd: float | None = None
+    # Kill switch state for this run (kill_switch.OUTCOME_*), None when no trigger.
+    kill_switch: str | None = None
 
     @property
     def worst_gap_usd(self) -> float:
@@ -102,6 +109,7 @@ def reconcile_provider(
         data_refreshed_at=(
             report.data_refreshed_at.isoformat() if report.data_refreshed_at else None
         ),
+        provider_day_usd=report.day_usd,
     )
     if report.status == STATUS_UNVERIFIABLE:
         finding.status = FINDING_UNVERIFIABLE

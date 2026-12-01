@@ -104,6 +104,10 @@ class ProviderCostReport:
     reason: str | None = None
     source: str | None = None
     data_refreshed_at: datetime | None = None
+    # Provider-reported spend over (at most) the last day, for the optional
+    # daily ceiling: Anthropic's 24h window, OpenAI's bucket for the current
+    # UTC day. None when not reported.
+    day_usd: float | None = None
 
 
 HttpGet = Callable[[str, dict[str, str], list[tuple[str, str]]], httpx.Response]
@@ -222,6 +226,7 @@ class AnthropicCostFetcher:
             status=STATUS_REPORTED,
             source=self.source,
             data_refreshed_at=refreshed,
+            day_usd=float(day_usd),
             windows=[
                 CostWindow(
                     "1h", effective_end - timedelta(hours=1), effective_end, float(hour_usd)
@@ -282,7 +287,9 @@ class OpenAICostFetcher:
             ("bucket_width", "1d"),
             ("limit", "7"),
         ]
+        today_start = int((start + timedelta(days=1)).timestamp())
         total = Decimal(0)
+        today = Decimal(0)
         page: str | None = None
         for _ in range(MAX_PAGES):
             params = base + ([("page", page)] if page else [])
@@ -291,7 +298,10 @@ class OpenAICostFetcher:
             if not isinstance(buckets, list):
                 raise ProviderCostError("response has no data list")
             for bucket in buckets:
-                total += _openai_bucket_usd(bucket)
+                amount = _openai_bucket_usd(bucket)
+                total += amount
+                if _bucket_start(bucket) >= today_start:
+                    today += amount
             page = body.get("next_page")
             if not body.get("has_more") or not page:
                 break
@@ -301,8 +311,16 @@ class OpenAICostFetcher:
             provider=self.slug,
             status=STATUS_REPORTED,
             source=self.source,
+            day_usd=float(today),
             windows=[CostWindow("since_prev_utc_midnight", start, now, float(total))],
         )
+
+
+def _bucket_start(bucket: dict[str, Any]) -> int:
+    value = bucket.get("start_time")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ProviderCostError("cost bucket has no numeric start_time")
+    return int(value)
 
 
 def _openai_bucket_usd(bucket: Any) -> Decimal:
