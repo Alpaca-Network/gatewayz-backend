@@ -139,7 +139,7 @@ def _normalize_vertex_api_model(api_model: dict) -> dict | None:
         if "inputTokenLimit" in api_model:
             input_token_limit = api_model.get("inputTokenLimit")
         if "outputTokenLimit" in api_model:
-            output_token_limit = api_model.get("outputTokenLimit")  # noqa: F841
+            output_token_limit = api_model.get("outputTokenLimit")
 
         # Default context lengths based on model family
         if input_token_limit is None:
@@ -199,6 +199,8 @@ def _normalize_vertex_api_model(api_model: dict) -> dict | None:
             "created": None,
             "description": description,
             "context_length": input_token_limit,
+            # The API's own output limit; kept so requests can be clamped to it.
+            "max_output_tokens": output_token_limit,
             "architecture": {
                 "modality": "text->text",
                 "input_modalities": input_modalities,

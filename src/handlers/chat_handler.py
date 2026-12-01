@@ -30,6 +30,11 @@ from src.services.circuit_breaker import CircuitBreakerError
 from src.services.credit_precheck import estimate_and_check_credits
 from src.services.job_usage import is_job_key_name, record_job_usage
 from src.services.key_purpose import enforce_same_model, is_validator_key
+from src.services.output_token_limits import (
+    acall_with_output_limit_retry,
+    call_with_output_limit_retry,
+    clamp_output_tokens,
+)
 from src.services.pricing import calculate_cost_split, get_model_pricing
 from src.services.provider_selector import get_selector
 
@@ -770,6 +775,15 @@ class ChatInferenceHandler:
         for provider in registry_model.get_enabled_providers() if registry_model else []:
             enforce_same_model(self.user, requested_model, provider.model_id)
 
+    def _input_tokens_or_none(self, messages: list) -> int | None:
+        """Estimated input tokens for the context-window clamp; None if unknown."""
+        try:
+            if not hasattr(self, "_estimate_inputs"):
+                return None
+            return self._estimate_input_tokens(messages)
+        except Exception:
+            return None
+
     def _call_provider(
         self,
         provider_name: str,
@@ -805,6 +819,10 @@ class ChatInferenceHandler:
         kwargs, dropped_params = filter_params_for_provider(provider_name, kwargs)
         if dropped_params:
             self.dropped_params = dropped_params
+        # Keep max_tokens within this provider's output limit for the model.
+        kwargs = clamp_output_tokens(
+            provider_name, model_id, kwargs, self._input_tokens_or_none(messages)
+        )
 
         # Bind the customer's own key (if any) for the duration of this call so
         # the provider client uses it instead of the platform key.
@@ -823,9 +841,9 @@ class ChatInferenceHandler:
             except Exception:
                 _is_openrouter_async = provider_name == "openrouter"
 
-            if _is_openrouter_async:
-                result = make_openrouter_request_openai(messages, model_id, **kwargs)
-            else:
+            def _dispatch(call_kwargs: dict) -> Any:
+                if _is_openrouter_async:
+                    return make_openrouter_request_openai(messages, model_id, **call_kwargs)
                 # Registry-based dispatch for all other providers
                 from src.handlers.provider_registry import PROVIDER_ROUTING
 
@@ -836,15 +854,21 @@ class ChatInferenceHandler:
                     # generation params filter_params_for_provider() forwards --
                     # inject it as a private kwarg the adapter pops immediately.
                     if provider_name == "community":
-                        kwargs = {**kwargs, "_gatewayz_billing_ref": self._billing_ref()}
-                    result = routing["request"](messages, model_id, **kwargs)
-                else:
-                    # Fallback to OpenRouter for unknown providers
-                    logger.warning(
-                        f"[ChatHandler] Provider '{provider_name}' not in PROVIDER_ROUTING, "
-                        f"falling back to OpenRouter"
-                    )
-                    result = make_openrouter_request_openai(messages, model_id, **kwargs)
+                        call_kwargs = {
+                            **call_kwargs,
+                            "_gatewayz_billing_ref": self._billing_ref(),
+                        }
+                    return routing["request"](messages, model_id, **call_kwargs)
+                # Fallback to OpenRouter for unknown providers
+                logger.warning(
+                    f"[ChatHandler] Provider '{provider_name}' not in PROVIDER_ROUTING, "
+                    f"falling back to OpenRouter"
+                )
+                return make_openrouter_request_openai(messages, model_id, **call_kwargs)
+
+            # A provider that still rejects max_tokens with a stated maximum
+            # ("must be less than or equal to N") is retried once with N.
+            result = call_with_output_limit_retry(_dispatch, kwargs, provider_name, model_id)
 
             # Record BYOK status only on success, so failover to a platform-key
             # provider correctly reflects the provider that actually served --
@@ -1109,6 +1133,10 @@ class ChatInferenceHandler:
         kwargs, dropped_params = filter_params_for_provider(provider_name, kwargs)
         if dropped_params:
             self.dropped_params = dropped_params
+        # Keep max_tokens within this provider's output limit (see _call_provider).
+        kwargs = clamp_output_tokens(
+            provider_name, model_id, kwargs, self._input_tokens_or_none(messages)
+        )
 
         # Sentinel value to signal iterator exhaustion (PEP 479 compliance)
         _STREAM_EXHAUSTED = object()
@@ -1162,36 +1190,41 @@ class ChatInferenceHandler:
             except Exception:
                 _is_openrouter_async_stream = provider_name == "openrouter"
 
-            if _is_openrouter_async_stream:
-                # OpenRouter supports native async streaming
-                stream = await make_openrouter_request_openai_stream_async(
-                    messages, model_id, **kwargs
-                )
-            else:
-                # Registry-based dispatch for all other providers
-                from src.handlers.provider_registry import PROVIDER_ROUTING
+            from src.handlers.provider_registry import PROVIDER_ROUTING
 
-                routing = PROVIDER_ROUTING.get(provider_name)
-                if routing and routing.get("stream"):
+            routing = None if _is_openrouter_async_stream else PROVIDER_ROUTING.get(provider_name)
+            is_sync_stream = bool(routing and routing.get("stream"))
+
+            async def _open_stream(call_kwargs: dict) -> Any:
+                if is_sync_stream:
                     # See the non-stream call site above for why this is injected here.
                     if provider_name == "community":
-                        kwargs = {**kwargs, "_gatewayz_billing_ref": self._billing_ref()}
+                        call_kwargs = {
+                            **call_kwargs,
+                            "_gatewayz_billing_ref": self._billing_ref(),
+                        }
                     # All non-OpenRouter providers use sync streaming clients
                     # Opening a sync stream waits for the provider's first response;
                     # do it in a thread so it doesn't block the event loop.
-                    stream = await asyncio.to_thread(
-                        routing["stream"], messages, model_id, **kwargs
+                    return await asyncio.to_thread(
+                        routing["stream"], messages, model_id, **call_kwargs
                     )
-                    is_sync_stream = True
-                else:
+                if not _is_openrouter_async_stream:
                     # Fallback to OpenRouter for unknown providers
                     logger.warning(
                         f"[ChatHandler] Provider '{provider_name}' not in PROVIDER_ROUTING, "
                         f"falling back to OpenRouter (streaming)"
                     )
-                    stream = await make_openrouter_request_openai_stream_async(
-                        messages, model_id, **kwargs
-                    )
+                # OpenRouter supports native async streaming
+                return await make_openrouter_request_openai_stream_async(
+                    messages, model_id, **call_kwargs
+                )
+
+            # Opening the stream is where a provider rejects max_tokens; retry
+            # that once with the maximum it states (see _call_provider).
+            stream = await acall_with_output_limit_retry(
+                _open_stream, kwargs, provider_name, model_id
+            )
             # Record BYOK status only on successful stream creation, and only
             # when the provider client took the customer's key.
             self.is_byok = self._byok_served(byok_token, provider_name)
