@@ -47,9 +47,8 @@ def test_the_message_names_the_endpoint_and_alternative():
 
 
 def test_openai_envelope_keeps_fields_and_adds_action():
-    body = DetailedErrorFactory.provider_out_of_credit(
-        "anthropic", "claude-sonnet-5", request_id="req_1"
-    ).dict(exclude_none=True)
+    response = DetailedErrorFactory.provider_out_of_credit("anthropic", "m5", request_id="req_1")
+    body = response.dict(exclude_none=True)
     error = body["error"]
     assert error["status"] == 402
     assert error["code"] == "PROVIDER_ERROR"
@@ -148,9 +147,7 @@ async def test_chat_streaming_budget_error_carries_action():
     ):
         chunks.append(str(chunk))
     errors = [
-        json.loads(c[len("data: ") :])
-        for c in chunks
-        if c.startswith("data: ") and '"error"' in c
+        json.loads(c[len("data: ") :]) for c in chunks if c.startswith("data: ") and '"error"' in c
     ]
     assert errors[0]["error"]["action"] == ACTION
     assert errors[0]["error"]["status"] == 402

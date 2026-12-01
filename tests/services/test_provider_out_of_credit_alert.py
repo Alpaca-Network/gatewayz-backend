@@ -9,6 +9,7 @@ to break the request that detected it.
 from __future__ import annotations
 
 from types import SimpleNamespace
+
 import pytest
 
 import src.services.provider_budget_alerts as alerts
@@ -206,4 +207,3 @@ def test_send_passes_reply_to_only_when_given(monkeypatch):
     spend_alerts.send(alert, _send, reply_to="user@example.com")
     assert "reply_to" not in calls[0]
     assert calls[1]["reply_to"] == "user@example.com"
-

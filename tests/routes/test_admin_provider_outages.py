@@ -107,9 +107,7 @@ def test_lists_open_outages_grouped_by_provider(admin, monkeypatch):
 
 
 def test_a_failed_read_is_a_503_not_an_empty_list(admin):
-    with patch(
-        "src.db.provider_budget_events.list_open_outages", side_effect=RuntimeError("down")
-    ):
+    with patch("src.db.provider_budget_events.list_open_outages", side_effect=RuntimeError("x")):
         response = client.get("/admin/provider-outages")
     assert response.status_code == 503
 
