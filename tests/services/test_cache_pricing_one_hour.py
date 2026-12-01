@@ -21,7 +21,7 @@ from src.services.pricing.cache_pricing import (
 )
 
 RATE = 0.000003
-PRICING = {"prompt": RATE, "completion": 0.0, "source": "test"}
+PRICING = {"prompt": RATE, "completion": 0.000015, "source": "test"}
 
 
 def _cost(write, write_1h=0, provider="anthropic"):

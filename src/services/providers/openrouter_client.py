@@ -472,13 +472,18 @@ def get_openrouter_async_client() -> AsyncOpenAI:
     AI provider. This is critical for reducing perceived TTFC.
     """
     try:
-        if not Config.OPENROUTER_API_KEY:
+        # A customer's own key (BYOK) bound for "openrouter" wins (pooled per
+        # key, so no cross-tenant reuse).
+        from src.services.byok import get_byok_key_for
+
+        api_key = get_byok_key_for("openrouter") or Config.OPENROUTER_API_KEY
+        if not api_key:
             raise ValueError("OpenRouter API key not configured")
 
         return get_pooled_async_client(
             provider="openrouter",
             base_url="https://openrouter.ai/api/v1",
-            api_key=Config.OPENROUTER_API_KEY,
+            api_key=api_key,
             default_headers={
                 "HTTP-Referer": Config.OPENROUTER_SITE_URL,
                 "X-Title": Config.OPENROUTER_SITE_NAME,

@@ -204,8 +204,11 @@ def get_estimation_method() -> str:
 # count of their base64 characters.
 #
 # Images: providers bill roughly (width x height) / 750 tokens, about 1,600
-# for a 1-megapixel image, and resize larger ones down to around that size.
-IMAGE_PART_TOKENS = 1600
+# for a 1-megapixel image, but newer models accept larger images before
+# resizing (several thousand tokens each), so the allowance is set well above
+# the 1-megapixel figure: an under-estimate here lets a request start that
+# the balance cannot pay for.
+IMAGE_PART_TOKENS = 4800
 # Documents / files / audio: estimated from the decoded payload size at about
 # one token per 3 bytes (PDF text plus page images are billed per page by
 # most providers, which lands near this for typical files), never less than
@@ -385,6 +388,35 @@ def request_uses_one_hour_cache(*parts: Any) -> bool:
         elif isinstance(item, list):
             stack.extend(v for v in item if isinstance(v, (dict, list)))
     return False
+
+
+# Cache-write price multipliers (Anthropic): a five-minute cache write costs
+# 1.25x the input rate, a one-hour write 2x.
+CACHE_WRITE_5M_MULTIPLIER = 1.25
+CACHE_WRITE_1H_MULTIPLIER = 2.0
+
+
+def request_cache_write_multiplier(*parts: Any) -> float:
+    """The highest cache-write price multiplier any ``cache_control`` marker in
+    the given request parts asks for: 2.0 for a one-hour TTL, 1.25 for any
+    other (five-minute) marker, 1.0 when there is none. Used to price the
+    worst case before a request runs."""
+    stack: list[Any] = list(parts)
+    seen = 0
+    found = 1.0
+    while stack and seen < 100_000:
+        seen += 1
+        item = stack.pop()
+        if isinstance(item, dict):
+            marker = item.get("cache_control")
+            if isinstance(marker, dict):
+                if str(marker.get("ttl") or "") == "1h":
+                    return CACHE_WRITE_1H_MULTIPLIER
+                found = CACHE_WRITE_5M_MULTIPLIER
+            stack.extend(v for v in item.values() if isinstance(v, (dict, list)))
+        elif isinstance(item, list):
+            stack.extend(v for v in item if isinstance(v, (dict, list)))
+    return found
 
 
 # ---------------------------------------------------------------------------

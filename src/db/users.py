@@ -2,7 +2,7 @@ import logging
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 
 from src.config.config import Config
@@ -1075,6 +1075,124 @@ def _charge_delivered_with_debt(
     return True
 
 
+_SHORTFALL_RPC_ERRORS = (
+    "insufficient_credits",
+    "insufficient_allowance",
+    "insufficient_purchased_credits",
+)
+
+
+def _report_unbilled_shortfall(user_id: int, requested: float, charged: float, reason: str) -> None:
+    """Loud record of usage that was delivered but could not be charged in full."""
+    shortfall = max(0.0, float(requested) - float(charged))
+    logger.error(
+        "UNBILLED_SHORTFALL: delivered request for user %s charged %.8f of %.8f "
+        "(unbilled %.8f, %s)",
+        sanitize_for_logging(str(user_id)),
+        float(charged),
+        float(requested),
+        shortfall,
+        reason,
+    )
+    try:
+        import sentry_sdk
+
+        sentry_sdk.capture_message(
+            "Delivered usage charged beyond the account balance",
+            level="error",
+            extras={
+                "user_id": user_id,
+                "requested_usd": float(requested),
+                "charged_usd": float(charged),
+                "unbilled_usd": shortfall,
+                "reason": reason,
+            },
+        )
+    except Exception:  # noqa: BLE001 - alerting must never break billing
+        pass
+
+
+def _charge_delivered_drain(
+    client,
+    user_id: int,
+    amount: float,
+    description: str,
+    metadata: dict | None,
+    request_id: str | None,
+) -> bool:
+    """For a charge made after the response was delivered (``allow_debt``)
+    that the balance cannot cover while CREDIT_DEBT_ENABLED is off: charge
+    everything the balance holds (allowance first, then purchased credits),
+    through the same atomic RPC, so the account is left at zero and the
+    pre-request credit check refuses its next paid request until credits are
+    added. The part that could not be charged is reported (log + Sentry).
+
+    True when a partial charge was recorded; False when nothing could be
+    charged (empty balance, or the RPC kept refusing) -- the caller then
+    refuses the charge as before, after the shortfall was reported."""
+    for _attempt in range(2):
+        try:
+            with track_database_query(table="users", operation="select"):
+                row = (
+                    client.table("users")
+                    .select("subscription_allowance, purchased_credits")
+                    .eq("id", user_id)
+                    .execute()
+                )
+            data = (row.data or [{}])[0]
+            allowance = Decimal(repr(float(data.get("subscription_allowance") or 0)))
+            purchased = Decimal(repr(float(data.get("purchased_credits") or 0)))
+        except Exception as e:  # noqa: BLE001
+            logger.error("Balance read for shortfall charge failed for user %s: %s", user_id, e)
+            break
+        allowance = max(Decimal(0), allowance.quantize(LEDGER_UNIT, rounding=ROUND_FLOOR))
+        purchased = max(Decimal(0), purchased.quantize(LEDGER_UNIT, rounding=ROUND_FLOOR))
+        requested = Decimal(repr(float(amount))).quantize(LEDGER_UNIT, rounding=ROUND_CEILING)
+        charge = min(allowance + purchased, requested)
+        if charge <= 0:
+            break
+        from_allowance = min(allowance, charge)
+        from_purchased = charge - from_allowance
+        from src.db.credit_transactions import TransactionType
+
+        rpc_params = {
+            "p_user_id": user_id,
+            "p_tokens_amount": float(charge),
+            "p_from_allowance": float(from_allowance),
+            "p_from_purchased": float(from_purchased),
+            "p_transaction_type": TransactionType.API_USAGE,
+            "p_description": description,
+            "p_metadata": {
+                **(metadata or {}),
+                "requested_usd": str(requested),
+                "charged_usd": str(charge),
+                "unbilled_usd": str(requested - charge),
+                "balance_drained": True,
+            },
+        }
+        if request_id:
+            rpc_params["p_request_id"] = str(request_id)
+        try:
+            with track_database_query(table="users", operation="rpc_atomic_deduct"):
+                result = client.rpc("atomic_deduct_credits", rpc_params).execute()
+        except Exception as e:  # noqa: BLE001
+            logger.error("Shortfall charge RPC failed for user %s: %s", user_id, e)
+            break
+        payload = result.data
+        if isinstance(payload, list) and payload:
+            payload = payload[0]
+        if isinstance(payload, dict) and payload.get("success") is True:
+            _report_unbilled_shortfall(user_id, float(requested), float(charge), "balance_drained")
+            return True
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if error not in _SHORTFALL_RPC_ERRORS:
+            logger.error("Shortfall charge refused for user %s: %s", user_id, error)
+            break
+        # The balance moved between the read and the charge: read it again.
+    _report_unbilled_shortfall(user_id, float(amount), 0.0, "nothing_chargeable")
+    return False
+
+
 def quantize_cost_up(cost: float) -> Decimal:
     """Round a positive cost UP to the smallest representable ledger unit (1e-8).
 
@@ -1102,10 +1220,14 @@ def deduct_credits(
     Deduct credits from user account by API key and log the transaction.
     Deducts from subscription_allowance first, then purchased_credits.
 
-    ``allow_debt`` is passed only for a charge made after the response was
-    produced. With it (and CREDIT_DEBT_ENABLED on), a balance too small for
-    the charge is charged in full and the rest recorded as an unpaid balance
-    (supabase function charge_with_debt) instead of the charge being refused.
+    ``allow_debt`` is passed for a charge made after the response was
+    produced (the provider has already been paid). With it, a delivered
+    request is never left unbilled: a balance too small for the charge is
+    charged in full and, with CREDIT_DEBT_ENABLED on, the rest recorded as an
+    unpaid balance (supabase function charge_with_debt); with it off, the
+    balance is drained to zero (so the next paid request is refused) and the
+    unbilled rest reported. A daily usage limit crossed by the delivered
+    request is charged too; the pre-inference gate refuses the next one.
 
     If a request_id is provided and a transaction with that request_id already
     exists, the deduction is skipped (idempotent behavior to prevent double-charging).
@@ -1276,8 +1398,19 @@ def deduct_credits(
         try:
             enforce_daily_usage_limit(user_id, tokens)
         except DailyUsageLimitExceeded as e:
-            logger.warning(f"Daily usage limit exceeded for user {user_id}: {e}")
-            raise ValueError(str(e)) from e
+            if allow_debt:
+                # The response was already delivered: refusing now would only
+                # lose the charge. Charge it; the pre-inference daily-limit
+                # gate (check_daily_limit_preflight) refuses the next request.
+                logger.warning(
+                    "Daily usage limit exceeded by a delivered request for user %s; "
+                    "charging it and blocking further requests: %s",
+                    user_id,
+                    e,
+                )
+            else:
+                logger.warning(f"Daily usage limit exceeded for user {user_id}: {e}")
+                raise ValueError(str(e)) from e
 
         # Get current balances
         allowance_before = float(user_lookup.data[0].get("subscription_allowance") or 0)
@@ -1363,11 +1496,7 @@ def deduct_credits(
                 elif isinstance(result_data, dict):
                     # RPC returned an error result (e.g. insufficient_credits, concurrent mod)
                     rpc_error = result_data.get("error", "unknown_rpc_error")
-                    if rpc_error in (
-                        "insufficient_credits",
-                        "insufficient_allowance",
-                        "insufficient_purchased_credits",
-                    ) and _charge_delivered_with_debt(
+                    if rpc_error in _SHORTFALL_RPC_ERRORS and _charge_delivered_with_debt(
                         allow_debt,
                         user_id,
                         tokens,
@@ -1377,6 +1506,23 @@ def deduct_credits(
                     ):
                         # Charged what the balance held; the rest is an unpaid
                         # balance (see _charge_delivered_with_debt).
+                        invalidate_user_cache(api_key)
+                        return
+                    if (
+                        rpc_error in _SHORTFALL_RPC_ERRORS
+                        and allow_debt
+                        and _charge_delivered_drain(
+                            client,
+                            user_id,
+                            tokens,
+                            description,
+                            metadata,
+                            rpc_request_id,
+                        )
+                    ):
+                        # Unpaid balances are off: the balance was charged in
+                        # full (left at zero, so the next paid request is
+                        # refused) and the unbilled rest reported.
                         invalidate_user_cache(api_key)
                         return
                     if rpc_error == "insufficient_credits":

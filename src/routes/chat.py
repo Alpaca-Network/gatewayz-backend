@@ -34,7 +34,7 @@ from src.services.anonymous_rate_limiter import (
 )
 from src.services.auth_rate_limiting import get_client_ip
 from src.services.billing import credit_holds
-from src.services.billing.credit_precheck import input_tokens_floor
+from src.services.billing.credit_precheck import cache_write_multiplier, input_tokens_floor
 from src.services.discount_credits.billing import release_for_request_async
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
 from src.services.key_purpose import enforce_no_routing_alias, is_validator_key
@@ -403,6 +403,7 @@ async def _enforce_key_spend_limit(user: dict, req: ProxyRequest, request: Reque
         tools=req.tools,
         tool_choice=req.tool_choice,
         input_tokens_floor=input_tokens_floor(request),
+        cache_write_multiplier=cache_write_multiplier(request),
     )
     if not check["allowed"]:
         limit, period = key_cap(user)
@@ -828,6 +829,7 @@ async def chat_completions(
                 "tools": req.tools,
                 "tool_choice": req.tool_choice,
                 "input_tokens_floor": input_tokens_floor(request),
+                "cache_write_multiplier": cache_write_multiplier(request),
             }
             # List-price capacity incl. this request's held discount credits
             # (identity, no DB call, while disabled).

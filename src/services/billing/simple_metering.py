@@ -94,6 +94,8 @@ async def charge_credits(
             description,
             {**(metadata or {}), "model": model, "cost_usd": cost, "request_id": billing_ref},
             billing_ref,
+            # Post-call charge: never left unbilled for a short balance.
+            allow_debt=True,
         )
         await asyncio.to_thread(
             users_module.record_usage, user["id"], api_key, model, max(1, int(tokens)), cost

@@ -12,9 +12,13 @@ This prevents:
 """
 
 import logging
+import math
 
 from src.services.pricing import calculate_cost
-from src.utils.token_estimator import estimate_request_input_tokens
+from src.utils.token_estimator import (
+    estimate_request_input_tokens,
+    request_cache_write_multiplier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +39,46 @@ def input_tokens_floor(request) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
+
+
+# Where /v1/messages leaves the highest cache-write multiplier its client body
+# asks for (request.state; see request_cache_write_multiplier).
+CACHE_WRITE_MULTIPLIER_STATE = "gatewayz_cache_write_multiplier"
+
+# Anthropic counts input with its own tokenizer, which yields more tokens than
+# the cl100k estimate for the same text (and the gap grows on newer models).
+# The pre-check prices a Claude request's estimated input with this margin.
+ANTHROPIC_INPUT_SAFETY_FACTOR = 1.15
+
+
+def cache_write_multiplier(request) -> float:
+    """The cache-write multiplier a route noted for the client's original
+    body (see CACHE_WRITE_MULTIPLIER_STATE), or 1.0."""
+    state = getattr(request, "state", None) if request is not None else None
+    value = getattr(state, CACHE_WRITE_MULTIPLIER_STATE, None) if state is not None else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 1.0
+    return max(1.0, min(float(value), 2.0))
+
+
+def is_anthropic_model(model_id: str | None) -> bool:
+    """True for a Claude model id in any of its spellings."""
+    lowered = (model_id or "").lower()
+    return "claude" in lowered or lowered.startswith("anthropic/")
+
+
+def priced_input_tokens(model_id: str, input_tokens: int, cache_multiplier: float = 1.0) -> int:
+    """The input token count the pre-check prices a request at.
+
+    For a Claude model the estimate is raised by the tokenizer margin
+    (ANTHROPIC_INPUT_SAFETY_FACTOR) and by the cache-write multiplier the
+    request asks for (1.25x for five-minute breakpoints, 2x for one-hour
+    ones), so the worst-case charge is covered before the request runs.
+    Other models: unchanged."""
+    if not is_anthropic_model(model_id):
+        return input_tokens
+    factor = ANTHROPIC_INPUT_SAFETY_FACTOR * max(1.0, float(cache_multiplier or 1.0))
+    return max(input_tokens, math.ceil(input_tokens * factor))
 
 
 def get_model_max_tokens(model_id: str) -> int:
@@ -59,6 +103,41 @@ def get_model_max_tokens(model_id: str) -> int:
         return DEFAULT_MAX_TOKENS
 
 
+def _maximum_cost_parts(
+    model_id: str,
+    messages: list[dict],
+    max_tokens: int | None,
+    tools: list | None,
+    tool_choice: object,
+    input_tokens_floor: int | None,
+    cache_write_multiplier: float | None,
+) -> tuple[float, int, int, int]:
+    """(max_cost, input_tokens, priced_input_tokens, max_output_tokens)."""
+    input_tokens = estimate_request_input_tokens(messages, tools, tool_choice)
+    if input_tokens_floor:
+        input_tokens = max(input_tokens, int(input_tokens_floor))
+    input_tokens = max(1, input_tokens)
+
+    if max_tokens is not None and max_tokens > 0:
+        max_output_tokens = max_tokens
+    else:
+        max_output_tokens = get_model_max_tokens(model_id)
+
+    multiplier = max(
+        float(cache_write_multiplier or 1.0),
+        request_cache_write_multiplier(messages, tools),
+    )
+    priced_input = priced_input_tokens(model_id, input_tokens, multiplier)
+    max_cost = calculate_cost(model_id, priced_input, max_output_tokens)
+
+    logger.debug(
+        f"Maximum cost calculation for {model_id}: "
+        f"input_tokens={input_tokens} (priced as {priced_input}), "
+        f"max_output_tokens={max_output_tokens}, max_cost=${max_cost:.6f}"
+    )
+    return max_cost, input_tokens, priced_input, max_output_tokens
+
+
 def calculate_maximum_cost(
     model_id: str,
     messages: list[dict],
@@ -67,6 +146,7 @@ def calculate_maximum_cost(
     tools: list | None = None,
     tool_choice: object = None,
     input_tokens_floor: int | None = None,
+    cache_write_multiplier: float | None = None,
 ) -> tuple[float, int, int]:
     """
     Calculate the MAXIMUM possible cost for a request.
@@ -85,31 +165,24 @@ def calculate_maximum_cost(
         tool_choice: The request's tool_choice
         input_tokens_floor: An input estimate made from the client's original
             request body (``/v1/messages``); the larger of the two is used
+        cache_write_multiplier: The cache-write multiplier the client's
+            original body asks for (``/v1/messages``); markers in ``messages``
+            and ``tools`` are also detected here
 
     Returns:
-        Tuple of (max_cost, input_tokens, max_output_tokens)
+        Tuple of (max_cost, input_tokens, max_output_tokens). ``input_tokens``
+        is the plain estimate; ``max_cost`` prices it with the Claude margin
+        and cache-write multiplier (see priced_input_tokens).
     """
-    input_tokens = estimate_request_input_tokens(messages, tools, tool_choice)
-    if input_tokens_floor:
-        input_tokens = max(input_tokens, int(input_tokens_floor))
-    input_tokens = max(1, input_tokens)
-
-    # Get effective max output tokens
-    if max_tokens is not None and max_tokens > 0:
-        max_output_tokens = max_tokens
-    else:
-        # Use model's default max
-        max_output_tokens = get_model_max_tokens(model_id)
-
-    # Calculate maximum possible cost
-    max_cost = calculate_cost(model_id, input_tokens, max_output_tokens)
-
-    logger.debug(
-        f"Maximum cost calculation for {model_id}: "
-        f"input_tokens={input_tokens}, max_output_tokens={max_output_tokens}, "
-        f"max_cost=${max_cost:.6f}"
+    max_cost, input_tokens, _, max_output_tokens = _maximum_cost_parts(
+        model_id,
+        messages,
+        max_tokens,
+        tools,
+        tool_choice,
+        input_tokens_floor,
+        cache_write_multiplier,
     )
-
     return max_cost, input_tokens, max_output_tokens
 
 
@@ -130,6 +203,7 @@ def calculate_affordable_max_tokens(
     """
     from src.config.config import Config
     from src.services.pricing import get_model_pricing
+    from src.services.pricing.pricing import apply_long_context_tier
 
     try:
         # Input cost includes markup via calculate_cost()
@@ -148,7 +222,7 @@ def calculate_affordable_max_tokens(
         )
         return None
 
-    pricing = get_model_pricing(model_id)
+    pricing = apply_long_context_tier(model_id, get_model_pricing(model_id), input_tokens)
     completion_rate = pricing.get("completion", 0.0)
     markup = Config.PRICING_MARKUP
 
@@ -257,6 +331,7 @@ def estimate_and_check_credits(
     tools: list | None = None,
     tool_choice: object = None,
     input_tokens_floor: int | None = None,
+    cache_write_multiplier: float | None = None,
 ) -> dict[str, any]:
     """
     Complete pre-flight check: estimate maximum cost and verify sufficiency.
@@ -285,23 +360,25 @@ def estimate_and_check_credits(
         ...     raise HTTPException(402, detail="Insufficient credits. Please add credits to continue.")
     """
     # Calculate maximum cost
-    max_cost, input_tokens, max_output_tokens = calculate_maximum_cost(
+    max_cost, input_tokens, priced_input, max_output_tokens = _maximum_cost_parts(
         model_id,
         messages,
         max_tokens,
-        tools=tools,
-        tool_choice=tool_choice,
-        input_tokens_floor=input_tokens_floor,
+        tools,
+        tool_choice,
+        input_tokens_floor,
+        cache_write_multiplier,
     )
 
-    # Check sufficiency (with affordability-based capping)
+    # Check sufficiency (with affordability-based capping), pricing the input
+    # the same way max_cost did.
     check_result = check_credit_sufficiency(
         user_credits,
         max_cost,
         model_id,
         max_output_tokens,
         is_trial,
-        input_tokens=input_tokens,
+        input_tokens=priced_input,
     )
 
     # Add token info to result

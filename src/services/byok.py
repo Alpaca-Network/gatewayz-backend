@@ -8,12 +8,19 @@ Helpers the inference paths use:
     request is served on a customer's key.
 
 Key injection uses a provider-scoped context variable (``byok_context``): the
-handler sets it around a provider call, and the central key-resolution points
-(``gateway_registry.get_provider_api_key`` and the OpenRouter pooled client) read
-it via ``get_byok_key_for`` and substitute the customer's key. This avoids
-threading an ``api_key`` argument through every provider client. The context is
-copied into ``asyncio.to_thread`` workers automatically, so sync provider clients
-see it too.
+handler sets it around a provider call, and the key-resolution points
+(``gateway_registry.get_provider_api_key``, the OpenRouter clients, the
+OpenAI-compatible adapter and the Anthropic clients) read it via
+``get_byok_key_for`` and substitute the customer's key. This avoids threading
+an ``api_key`` argument through every provider client. The context is copied
+into ``asyncio.to_thread`` workers automatically, so sync provider clients see
+it too.
+
+Billing: a request is billed as BYOK (routing fee only) ONLY when the provider
+client actually took the customer's key -- ``get_byok_key_for`` marks the
+binding used when it hands the key out (:func:`byok_key_used`). A provider
+whose client reads the platform key never marks it, so the request is billed
+at the normal rate: Gatewayz never pays for a request billed fee-only.
 
 See docs/BUSINESS_PIVOT_DIRECT_SUPPLY.md Phase 5.
 """
@@ -24,8 +31,23 @@ import os
 
 logger = logging.getLogger(__name__)
 
-# (provider_slug, api_key) currently in effect for the running request, or None.
-_byok_context: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+
+class ByokBinding:
+    """The customer key bound for one provider call. ``used`` turns True when a
+    provider client takes the key (see get_byok_key_for). Shared by reference
+    with the worker threads the call runs in, so a sync client marking it is
+    seen by the handler."""
+
+    __slots__ = ("provider_slug", "api_key", "used")
+
+    def __init__(self, provider_slug: str, api_key: str) -> None:
+        self.provider_slug = provider_slug
+        self.api_key = api_key
+        self.used = False
+
+
+# The BYOK binding in effect for the running request, or None.
+_byok_context: contextvars.ContextVar[ByokBinding | None] = contextvars.ContextVar(
     "byok_context", default=None
 )
 
@@ -44,34 +66,60 @@ def byok_enabled() -> bool:
         return os.getenv("BYOK_ENABLED", "false").strip().lower() in ("1", "true", "yes")
 
 
-def set_byok_context(provider_slug: str, api_key: str):
+class ByokToken:
+    """What :func:`set_byok_context` returns: the context-variable token plus
+    the binding it set."""
+
+    __slots__ = ("var_token", "binding")
+
+    def __init__(self, var_token, binding: ByokBinding) -> None:
+        self.var_token = var_token
+        self.binding = binding
+
+
+def set_byok_context(provider_slug: str, api_key: str) -> ByokToken:
     """Bind *api_key* as the BYOK key for *provider_slug* for the current context.
 
-    Returns a token to pass to :func:`reset_byok_context` in a ``finally`` block.
+    Returns a token to pass to :func:`reset_byok_context` in a ``finally`` block
+    and to :func:`byok_key_used` to learn whether the provider took the key.
     """
-    return _byok_context.set((provider_slug, api_key))
+    binding = ByokBinding(provider_slug, api_key)
+    return ByokToken(_byok_context.set(binding), binding)
 
 
 def reset_byok_context(token) -> None:
     """Undo a prior :func:`set_byok_context` using its token."""
+    var_token = token.var_token if isinstance(token, ByokToken) else token
     try:
-        _byok_context.reset(token)
-    except (ValueError, LookupError):
+        _byok_context.reset(var_token)
+    except (ValueError, LookupError, TypeError):
         # Token from a different context (e.g. reset in a worker thread). Clearing
         # is best-effort; a stale value cannot leak across requests because the
         # context is per-request.
         _byok_context.set(None)
 
 
+def byok_key_used(token) -> bool:
+    """True when a provider client took the customer's key during the call
+    bound by *token*. False for None, anything that is not a BYOK token, and a
+    binding no client read: such a request ran on the platform key and must
+    be billed in full."""
+    binding = getattr(token, "binding", None)
+    return isinstance(binding, ByokBinding) and binding.used
+
+
 def get_byok_key_for(provider_slug: str) -> str | None:
     """Return the BYOK key bound for *provider_slug* in the current context, else None.
 
     Provider-scoped so a key bound for one provider is never used for another
-    (e.g. during failover to a different upstream).
+    (e.g. during failover to a different upstream). Call this only where the
+    returned key is then used for the upstream call: it marks the binding
+    used, which is what lets the request be billed as BYOK.
     """
-    ctx = _byok_context.get()
-    if ctx and ctx[0] == provider_slug:
-        return ctx[1]
+    binding = _byok_context.get()
+    if binding is not None and binding.provider_slug == provider_slug:
+        binding.used = True
+        return binding.api_key
     return None
 
 
@@ -127,3 +175,78 @@ def byok_routing_fee(upstream_cost: float) -> float:
     if upstream_cost <= 0:
         return 0.0
     return round(upstream_cost * rate, 6)
+
+
+# ---------------------------------------------------------------------------
+# Which providers can serve on a customer's key, and checking a key
+# ---------------------------------------------------------------------------
+
+# Providers whose inference client reads the key through get_byok_key_for
+# (besides the OpenAI-compatible adapters without a pooled client factory,
+# added in byok_capable_providers). A key stored for any other provider would
+# never be used, so registering one is refused.
+_BYOK_CLIENT_PROVIDERS = frozenset({"anthropic", "openrouter"})
+
+ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models?limit=1"
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+KEY_CHECK_TIMEOUT_SECONDS = 10.0
+
+
+def byok_capable_providers() -> frozenset[str]:
+    """Provider slugs whose client serves a request on a bound customer key."""
+    slugs = set(_BYOK_CLIENT_PROVIDERS)
+    try:
+        from src.services.providers.adapter_configs import ADAPTER_CONFIGS
+
+        slugs.update(slug for slug, cfg in ADAPTER_CONFIGS.items() if cfg.client_factory is None)
+    except Exception as e:  # noqa: BLE001 - fall back to the fixed set
+        logger.warning("BYOK capability lookup failed: %s", type(e).__name__)
+    return frozenset(slugs)
+
+
+def provider_supports_byok(provider_slug: str) -> bool:
+    return (provider_slug or "").lower() in byok_capable_providers()
+
+
+def _key_check_request(provider_slug: str, api_key: str) -> tuple[str, dict[str, str]] | None:
+    """(url, headers) of a cheap authenticated read for the provider, or None."""
+    if provider_slug == "anthropic":
+        return ANTHROPIC_MODELS_URL, {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    if provider_slug == "openrouter":
+        # /models is public on OpenRouter; /key requires a valid key.
+        return OPENROUTER_KEY_URL, {"Authorization": f"Bearer {api_key}"}
+    try:
+        from src.services.providers.adapter_configs import ADAPTER_CONFIGS
+
+        cfg = ADAPTER_CONFIGS.get(provider_slug)
+    except Exception:  # noqa: BLE001
+        cfg = None
+    if cfg is None or not cfg.base_url:
+        return None
+    return f"{cfg.base_url.rstrip('/')}/models", {"Authorization": f"Bearer {api_key}"}
+
+
+async def verify_provider_key(provider_slug: str, api_key: str) -> bool | None:
+    """Check a customer's key against the provider before it is stored.
+
+    True: the provider accepted it. False: the provider rejected it (401/403).
+    None: it could not be checked (no check for this provider, network error,
+    unexpected status). The key itself is never logged."""
+    request = _key_check_request((provider_slug or "").lower(), api_key)
+    if request is None:
+        return None
+    url, headers = request
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=KEY_CHECK_TIMEOUT_SECONDS) as client:
+            response = await client.get(url, headers=headers)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("BYOK key check for %s failed: %s", provider_slug, type(e).__name__)
+        return None
+    if response.status_code in (401, 403):
+        return False
+    if 200 <= response.status_code < 300:
+        return True
+    logger.warning("BYOK key check for %s returned HTTP %s", provider_slug, response.status_code)
+    return None
