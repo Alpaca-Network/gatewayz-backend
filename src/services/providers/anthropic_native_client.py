@@ -69,7 +69,14 @@ def _api_key() -> str:
     be billed at the BYOK fee), else the platform key."""
     from src.services.byok import get_byok_key_for
 
-    key = get_byok_key_for("anthropic") or Config.ANTHROPIC_API_KEY
+    key = get_byok_key_for("anthropic")
+    if not key:
+        # Platform key: refused while the spend guard emergency stop is on.
+        from src.services.spend_guard.emergency_stop import ensure_provider_enabled
+
+        key = Config.ANTHROPIC_API_KEY
+        if key:
+            ensure_provider_enabled("anthropic")
     if not key:
         raise ValueError("Anthropic API key not configured")
     return key

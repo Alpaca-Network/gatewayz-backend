@@ -126,3 +126,78 @@ def suspend_account_keys(user_id: int) -> dict[str, Any]:
     keys = active_keys(user_id)
     revoked = revoke_user_keys(user_id)
     return {"keys": keys, "revoked": int(revoked or 0)}
+
+
+# Provider emergency stops (migration 20261201140000_spend_guard_provider_stops.sql)
+
+STOP_ENGAGED = "engaged"
+STOP_ALREADY_ACTIVE = "already_active"
+STOP_REARM_HOLD = "rearm_hold"
+
+
+def _scalar(data: Any) -> Any:
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if isinstance(data, dict):
+        data = next(iter(data.values()), None)
+    return data
+
+
+def engage_provider_stop(
+    provider: str, trigger_kind: str, amount_usd: float | None, details: dict[str, Any]
+) -> str:
+    """``engaged`` for exactly one caller, else ``already_active`` / ``rearm_hold``."""
+    result = (
+        get_supabase_client()
+        .rpc(
+            "spend_guard_engage_provider_stop",
+            {
+                "p_provider": provider,
+                "p_trigger_kind": trigger_kind,
+                "p_amount_usd": amount_usd,
+                "p_details": details,
+            },
+        )
+        .execute()
+    )
+    state = _scalar(result.data)
+    if state not in (STOP_ENGAGED, STOP_ALREADY_ACTIVE, STOP_REARM_HOLD):
+        raise ValueError("unexpected engage result")
+    return str(state)
+
+
+def clear_provider_stop(provider: str, cleared_by: str, rearm_seconds: int) -> bool:
+    """True when an active stop was cleared."""
+    result = (
+        get_supabase_client()
+        .rpc(
+            "spend_guard_clear_provider_stop",
+            {
+                "p_provider": provider,
+                "p_cleared_by": cleared_by,
+                "p_rearm_seconds": int(rearm_seconds),
+            },
+        )
+        .execute()
+    )
+    return _scalar(result.data) is True
+
+
+def record_stop_outcome(provider: str, outcome: dict[str, Any]) -> None:
+    get_supabase_client().table("spend_guard_provider_stops").update({"outcome": outcome}).eq(
+        "provider", provider
+    ).execute()
+
+
+def list_provider_stops(active_only: bool = False) -> list[dict[str, Any]]:
+    query = (
+        get_supabase_client()
+        .table("spend_guard_provider_stops")
+        .select(
+            "provider, active, trigger_kind, amount_usd, details, outcome, engaged_at, "
+            "engage_count, cleared_at, cleared_by, rearm_at, updated_at"
+        )
+    )
+    if active_only:
+        query = query.eq("active", True)
+    return _rows(query.execute())

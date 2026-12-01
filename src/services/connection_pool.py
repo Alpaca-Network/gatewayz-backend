@@ -314,6 +314,20 @@ def get_pool_stats() -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def _ensure_platform_key_allowed(slug: str, api_key: str | None, platform_key: str | None) -> None:
+    """Spend guard emergency stop: refuse the platform key for a stopped provider.
+
+    Raises HTTP 503 ``provider_disabled`` when ``api_key`` is the platform key
+    and the stop is on. A customer's own key (BYOK) is not Gatewayz spend and
+    is never blocked.
+    """
+    from src.services.spend_guard.emergency_stop import ensure_provider_enabled
+
+    if not platform_key or api_key != platform_key:
+        return
+    ensure_provider_enabled(slug)
+
+
 def get_provider_pooled_client(slug: str) -> OpenAI:
     """Return a pooled OpenAI-compat client for *slug*, configured from the DB registry.
 
@@ -331,6 +345,9 @@ def get_provider_pooled_client(slug: str) -> OpenAI:
     api_key = get_provider_api_key(slug)
     if not api_key:
         raise ValueError(f"{slug} API key not configured (env var: {entry.get('api_key_env_var')})")
+    env_var = entry.get("api_key_env_var")
+    platform_key = (getattr(Config, env_var, None) or os.environ.get(env_var)) if env_var else None
+    _ensure_platform_key_allowed(slug, api_key, platform_key)
 
     base_url = entry.get("base_url")
     if not base_url:
@@ -516,6 +533,7 @@ def get_openai_pooled_client() -> OpenAI:
     """
     if not Config.OPENAI_API_KEY:
         raise ValueError("OpenAI API key not configured")
+    _ensure_platform_key_allowed("openai", Config.OPENAI_API_KEY, Config.OPENAI_API_KEY)
 
     return get_pooled_client(
         provider="openai",
@@ -538,6 +556,7 @@ def get_anthropic_pooled_client() -> OpenAI:
     api_key = get_byok_key_for("anthropic") or Config.ANTHROPIC_API_KEY
     if not api_key:
         raise ValueError("Anthropic API key not configured")
+    _ensure_platform_key_allowed("anthropic", api_key, Config.ANTHROPIC_API_KEY)
 
     return get_pooled_client(
         provider="anthropic",

@@ -46,15 +46,24 @@ def _insert_generic(cur, table: str, overrides: dict) -> int:
     return cur.fetchone()[0]
 
 
-def _ledger(cur, user_id, amount, ttype="api_usage", age="1 hour", request_id=None, meta=None):
+def _ledger(
+    cur,
+    user_id,
+    amount,
+    ttype="api_usage",
+    age="1 hour",
+    request_id=None,
+    meta=None,
+    description="test",
+):
     cur.execute(
         """
         INSERT INTO public.credit_transactions
             (user_id, amount, transaction_type, description, metadata,
              balance_before, balance_after, created_at, request_id)
-        VALUES (%s, %s, %s, 'test', %s::jsonb, 100, 100, now() - %s::interval, %s)
+        VALUES (%s, %s, %s, %s, %s::jsonb, 100, 100, now() - %s::interval, %s)
         """,
-        (user_id, amount, ttype, json.dumps(meta or {}), age, request_id),
+        (user_id, amount, ttype, description, json.dumps(meta or {}), age, request_id),
     )
 
 
@@ -143,6 +152,7 @@ def test_account_usage_unbacked_inputs(db):
             meta={"balance_drained": True, "unbilled_usd": "0.75"},
         )
         _ledger(cur, user_id, -6.0, age="10 days")  # usage before the window
+        # Allowance grants carry no Stripe invoice id: not paid money (20261201130000).
         _ledger(cur, user_id, 20.0, ttype="subscription_renewal", age="20 days")
         _ledger(cur, user_id, 50.0, ttype="admin_credit", age="20 days")  # not paid money
         _insert_generic(
@@ -167,7 +177,49 @@ def test_account_usage_unbacked_inputs(db):
         assert float(row["shortfall_usd"]) == 0.75
         assert row["shortfall_count"] == 1
         assert float(row["usage_before_usd"]) == 6.0
-        assert float(row["paid_usd"]) == 30.0
+        assert float(row["paid_usd"]) == 10.0
+
+
+def test_allowance_grants_and_test_rows_are_not_paid_money(db):
+    with db.cursor() as cur:
+        user_id = _insert_user(cur)
+        _ledger(cur, user_id, -40.0)  # usage in the window
+        # Monthly allowance resets as the renewal path writes them: no invoice id.
+        for _ in range(3):
+            _ledger(
+                cur,
+                user_id,
+                15.0,
+                ttype="subscription_renewal",
+                age="30 days",
+                meta={"tier": "pro", "new_allowance": 15.0},
+                description="Monthly allowance reset - PRO tier ($15.0)",
+            )
+        _ledger(
+            cur,
+            user_id,
+            15.0,
+            ttype="subscription_upgrade",
+            age="30 days",
+            meta={"from_tier": "basic", "to_tier": "pro", "subscription_id": "sub_fake"},
+        )
+        # Ledger rows written by automated tests.
+        for ttype in ("purchase", "bonus", "trial", "admin_credit", "refund", "transfer"):
+            _ledger(cur, user_id, 100.0, ttype=ttype, age="40 days", description="Test purchase")
+        _insert_generic(
+            cur,
+            "payments",
+            {
+                "user_id": user_id,
+                "amount_usd": 500,
+                "amount_cents": 50000,
+                "status": "completed",
+                "metadata": json.dumps({"description": "Test purchase"}),
+            },
+        )
+        row = _usage(cur, user_id)
+        assert float(row["paid_usd"]) == 0.0
+        assert float(row["charged_usd"]) == 40.0
 
 
 def test_account_without_usage_is_not_returned(db):
@@ -183,6 +235,8 @@ def test_service_role_only(db):
         "public.spend_guard_provider_recorded_cost(timestamp with time zone, "
         "timestamp with time zone)",
         "public.spend_guard_account_usage(timestamp with time zone, timestamp with time zone)",
+        "public.spend_guard_engage_provider_stop(text, text, numeric, jsonb)",
+        "public.spend_guard_clear_provider_stop(text, text, integer)",
     )
     with db.cursor() as cur:
         for fn in functions:
@@ -193,7 +247,7 @@ def test_service_role_only(db):
             ):
                 cur.execute("SELECT has_function_privilege(%s, %s, 'EXECUTE')", (role, fn))
                 assert cur.fetchone()[0] is allowed, (fn, role)
-        for table in ("spend_guard_alerts", "spend_guard_state"):
+        for table in ("spend_guard_alerts", "spend_guard_state", "spend_guard_provider_stops"):
             cur.execute(
                 "SELECT relrowsecurity FROM pg_class WHERE oid = %s::regclass",
                 (f"public.{table}",),
@@ -204,3 +258,42 @@ def test_service_role_only(db):
                     "SELECT has_table_privilege(%s, %s, 'SELECT')", (role, f"public.{table}")
                 )
                 assert cur.fetchone()[0] is False, (table, role)
+
+
+ENGAGE = (
+    "SELECT public.spend_guard_engage_provider_stop("
+    "%s::text, 'provider_gap'::text, 12.5::numeric, '{}'::jsonb)"
+)
+CLEAR_STOP = (
+    "SELECT public.spend_guard_clear_provider_stop(%s::text, 'admin:test'::text, %s::integer)"
+)
+
+
+def test_provider_stop_engages_once_and_clears_with_rearm_hold(db):
+    provider = f"sqltest-{secrets.token_hex(4)}"
+    with db.cursor() as cur:
+        cur.execute(ENGAGE, (provider,))
+        assert cur.fetchone()[0] == "engaged"
+        cur.execute(ENGAGE, (provider,))
+        assert cur.fetchone()[0] == "already_active"
+
+        cur.execute(CLEAR_STOP, (provider, 3600))
+        assert cur.fetchone()[0] is True
+        cur.execute(CLEAR_STOP, (provider, 3600))
+        assert cur.fetchone()[0] is False  # nothing active to clear
+        cur.execute(ENGAGE, (provider,))
+        assert cur.fetchone()[0] == "rearm_hold"
+
+        cur.execute(
+            "UPDATE public.spend_guard_provider_stops SET rearm_at = now() - interval '1 second'"
+            " WHERE provider = %s",
+            (provider,),
+        )
+        cur.execute(ENGAGE, (provider,))
+        assert cur.fetchone()[0] == "engaged"
+        cur.execute(
+            "SELECT active, engage_count, cleared_at FROM public.spend_guard_provider_stops"
+            " WHERE provider = %s",
+            (provider,),
+        )
+        assert cur.fetchone() == (True, 2, None)

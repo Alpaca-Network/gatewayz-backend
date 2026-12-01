@@ -85,3 +85,86 @@ def test_state_read_failure_is_503(admin):
     with patch("src.db.spend_guard.load_states", side_effect=RuntimeError("db down")):
         response = client.get("/admin/spend-guard")
     assert response.status_code == 503
+
+
+# --------------------------------------------------------------------------- provider stops
+
+CLEAR = "/admin/spend-guard/provider-stops/anthropic/clear"
+
+
+@pytest.fixture
+def clean_stops():
+    from src.services.spend_guard import emergency_stop
+
+    emergency_stop._reset_for_tests()
+    yield emergency_stop
+    emergency_stop._reset_for_tests()
+
+
+def test_get_lists_provider_stops(admin, clean_stops):
+    clean_stops.mark_stopped("anthropic")
+    stops = [{"provider": "anthropic", "active": True, "trigger_kind": "provider_gap"}]
+    with (
+        patch("src.db.spend_guard.load_states", return_value={}),
+        patch("src.db.spend_guard.list_provider_stops", return_value=stops),
+    ):
+        response = client.get("/admin/spend-guard")
+    data = response.json()["data"]
+    assert data["provider_stops"] == stops
+    assert data["this_replica"]["emergency_stop"]["stopped_providers"] == ["anthropic"]
+    assert data["config"]["kill_switch"]["enabled"] is Config.SPEND_GUARD_KILL_SWITCH
+
+
+def test_clear_requires_admin():
+    response = client.post(CLEAR)
+    assert response.status_code in (401, 403)
+
+
+def test_clear_route_uses_admin_auth_dependency():
+    from fastapi.routing import APIRoute
+
+    path = "/admin/spend-guard/provider-stops/{provider}/clear"
+    (route,) = [r for r in app.routes if isinstance(r, APIRoute) and r.path == path]
+    assert route.methods == {"POST"}
+    deps = {getattr(d.call, "__name__", "") for d in route.dependant.dependencies}
+    assert "require_admin_or_env_key" in deps
+
+
+def test_clear_lifts_stop_and_audits(admin, clean_stops, monkeypatch):
+    monkeypatch.setattr(Config, "SPEND_GUARD_KILL_REARM_HOURS", 24.0)
+    clean_stops.mark_stopped("anthropic")
+    with (
+        patch("src.db.spend_guard.clear_provider_stop", return_value=True) as clear,
+        patch("src.db.audit.record_audit") as audit,
+    ):
+        response = client.post(CLEAR, json={"rearm_after_hours": 2})
+    assert response.status_code == 200
+    assert response.json()["data"]["rearm_after_hours"] == 2
+    provider, cleared_by, rearm_seconds = clear.call_args.args
+    assert provider == "anthropic" and cleared_by.startswith("admin:") and rearm_seconds == 7200
+    assert not clean_stops.is_provider_stopped("anthropic")
+    assert audit.call_args.kwargs["action"] == "spend_guard.provider_stop_cleared"
+
+
+def test_clear_default_rearm_and_no_body(admin, clean_stops, monkeypatch):
+    monkeypatch.setattr(Config, "SPEND_GUARD_KILL_REARM_HOURS", 24.0)
+    with (
+        patch("src.db.spend_guard.clear_provider_stop", return_value=True) as clear,
+        patch("src.db.audit.record_audit"),
+    ):
+        response = client.post(CLEAR)
+    assert response.status_code == 200
+    assert clear.call_args.args[2] == 86400
+
+
+def test_clear_without_active_stop_is_404(admin, clean_stops):
+    clean_stops.mark_stopped("anthropic")
+    with patch("src.db.spend_guard.clear_provider_stop", return_value=False):
+        response = client.post(CLEAR)
+    assert response.status_code == 404
+    assert clean_stops.is_provider_stopped("anthropic")
+
+
+def test_clear_rejects_bad_provider_slug(admin):
+    response = client.post("/admin/spend-guard/provider-stops/Bad%20Slug/clear")
+    assert response.status_code == 422
