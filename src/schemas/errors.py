@@ -171,6 +171,15 @@ class ErrorDetail(BaseModel):
         examples=["https://www.gatewayz.ai/contact"],
     )
 
+    action: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "Machine-readable next step the client can offer, e.g. "
+            '{"type": "notify_admins", "endpoint": "/v1/support/topup-request", '
+            '"method": "POST"} when our provider account for the model is out of credit'
+        ),
+    )
+
     class Config:
         json_schema_extra = {
             "example": {

@@ -531,6 +531,9 @@ def create_app() -> FastAPI:
         # Public contact / lead form for gatewayz.ai: POST /v1/contact. Replaces
         # the beta-landing send-contact-email edge function (src/routes/contact.py).
         ("contact", "Public Contact Form"),
+        # POST /v1/support/topup-request: a user asks the team to top up a provider
+        # account that is out of credit (src/routes/support.py).
+        ("support", "Support Requests"),
     ]
 
     # Define non-v1 routes (loaded directly on app without prefix)
@@ -558,6 +561,8 @@ def create_app() -> FastAPI:
         ("admin_status", "Admin Status"),  # Unified status: jobs + integrations + secrets presence
         # Spend guard: provider spend reconciliation + unbacked-usage accounts.
         ("admin_spend_guard", "Admin Spend Guard"),
+        # Provider accounts out of credit: list + clear after a top-up.
+        ("admin_provider_outages", "Admin Provider Outages"),
         (
             "admin_staff",
             "Admin Staff Management",

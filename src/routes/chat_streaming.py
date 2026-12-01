@@ -468,11 +468,14 @@ async def stream_generator(
         error_str = str(e).lower()
         error_message = "Streaming error occurred"
         error_type = "stream_error"
+        error_status = 500
+        error_action = None
 
         from src.utils.errors import (
             PROVIDER_CAPACITY_MESSAGE,
             is_provider_budget_error,
             parse_upstream_status,
+            provider_budget_action,
             sanitize_provider_error_for_user,
         )
 
@@ -509,6 +512,9 @@ async def stream_generator(
         if is_provider_budget_error(error_str):
             error_message = PROVIDER_CAPACITY_MESSAGE
             error_type = "capacity_error"
+            # Terminal, like the non-stream 402, plus the "ping the team" hint.
+            error_status = 402
+            error_action = provider_budget_action()
             try:
                 from src.utils.sentry_context import capture_provider_error
 
@@ -667,6 +673,8 @@ async def stream_generator(
             provider=provider if "provider" in dir() else None,
             model=model if "model" in dir() else None,
             request_id=request_id if "request_id" in dir() else None,
+            status=error_status,
+            action=error_action,
         )
         yield create_done_sse()
     finally:

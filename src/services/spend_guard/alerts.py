@@ -8,7 +8,8 @@ Every alert that passes the dedupe gate is:
 3. emailed to ``SPEND_GUARD_ALERT_EMAIL`` through ``src.services.email``
    (Resend). Unset: an extra ERROR line says so, nothing is sent.
 
-Dedupe: one alert per (kind, subject) per ``SPEND_GUARD_DEDUPE_HOURS``,
+Dedupe: one alert per (kind, subject) per ``SPEND_GUARD_DEDUPE_HOURS`` (or the
+alert's own ``cooldown_s``),
 claimed atomically in the database (``spend_guard_claim_alert``) so several
 API replicas send it once. If the claim itself fails (database down) the
 alert is delivered anyway: a duplicate is better than a missed leak.
@@ -31,6 +32,9 @@ KIND_PROVIDER_GAP = "provider_gap"
 KIND_PROVIDER_ERROR = "provider_cost_api_error"
 KIND_UNBACKED = "unbacked_usage"
 KIND_UNBILLED = "unbilled_usage"
+# One of our provider accounts is out of credit / over its spend limit
+# (src/services/provider_budget_alerts.py). Subject = provider slug.
+KIND_PROVIDER_OUT_OF_CREDIT = "provider_out_of_credit"
 
 SUBJECT_PREFIX = "[Gatewayz spend guard]"
 
@@ -43,6 +47,8 @@ class SpendAlert:
     amount_usd: float | None
     lines: list[str] = field(default_factory=list)
     details: dict[str, Any] = field(default_factory=dict)
+    # Dedupe window for this alert; None = SPEND_GUARD_DEDUPE_HOURS.
+    cooldown_s: int | None = None
 
 
 @dataclass
@@ -64,7 +70,8 @@ def claim(alert: SpendAlert, claim_fn: Callable[..., bool] | None = None) -> boo
 
         claim_fn = db.claim_alert
     try:
-        return bool(claim_fn(alert.kind, alert.subject, cooldown_seconds(), alert.amount_usd))
+        cooldown = cooldown_seconds() if alert.cooldown_s is None else max(0, alert.cooldown_s)
+        return bool(claim_fn(alert.kind, alert.subject, cooldown, alert.amount_usd))
     except Exception as e:  # noqa: BLE001 - never let the gate swallow an alert
         logger.warning(
             "Spend guard: dedupe claim failed for %s/%s (%s); sending anyway",
@@ -82,7 +89,11 @@ def _email_body(alert: SpendAlert) -> tuple[str, str]:
     return body, text
 
 
-def send(alert: SpendAlert, send_email_fn: Callable[..., Any] | None = None) -> DeliveryResult:
+def send(
+    alert: SpendAlert,
+    send_email_fn: Callable[..., Any] | None = None,
+    reply_to: str | None = None,
+) -> DeliveryResult:
     """Deliver an alert that already passed ``claim``."""
     record = {
         "kind": alert.kind,
@@ -118,6 +129,7 @@ def send(alert: SpendAlert, send_email_fn: Callable[..., Any] | None = None) -> 
     if send_email_fn is None:
         from src.services.email import send_email as send_email_fn
     html_body, text_body = _email_body(alert)
+    extra: dict[str, Any] = {"reply_to": reply_to} if reply_to else {}
     try:
         outcome = send_email_fn(
             to=recipient,
@@ -125,6 +137,7 @@ def send(alert: SpendAlert, send_email_fn: Callable[..., Any] | None = None) -> 
             html=html_body,
             text=text_body,
             tags=[{"name": "category", "value": "spend_guard"}],
+            **extra,
         )
         result.emailed = bool(getattr(outcome, "sent", False))
         result.email_error = getattr(outcome, "error", None)

@@ -10,7 +10,7 @@ Public surface (re-exported verbatim for importers):
   - ``APIExceptions`` (FastAPI HTTPException builders)
   - ``DetailedErrorFactory`` (provider-error -> client-status mapping)
   - ``parse_upstream_status`` (labelled upstream HTTP status extraction)
-  - ``PROVIDER_CAPACITY_MESSAGE``, ``is_provider_budget_error``,
+  - ``PROVIDER_CAPACITY_MESSAGE``, ``provider_budget_action``, ``is_provider_budget_error``,
     ``classify_provider_budget_error``, ``PROVIDER_BUDGET_REASONS``,
     ``sanitize_provider_error_for_user`` (user-facing sanitization)
   - ``ErrorCode``/``ErrorCategory`` enums and their helper functions
@@ -413,13 +413,42 @@ import re
 # status, and they were being told opposite things about one condition.
 #
 # A spend limit stays reached until a person raises it or tops the account up,
-# so the message says that, and says what the caller can actually do now. It
-# still names no key, no URL, and no dollar figure.
+# so the message says that, and says what the caller can actually do now: the
+# team is alerted automatically (src/services/provider_budget_alerts.py), and
+# the caller can ping it through PROVIDER_BUDGET_ACTION or switch model. It
+# still names no key, no URL, and no dollar figure, and does not say
+# "temporarily" (tests/utils/test_capacity_message_agrees_with_status.py).
 PROVIDER_CAPACITY_MESSAGE = (
-    "This model is unavailable: a spending limit on our provider account has been "
-    "reached. Retrying will not clear it. Please use a different model, or contact "
-    "support so the limit can be raised."
+    "This model is unavailable right now: our provider account for it is out of "
+    "credit. The Gatewayz team has been notified. You can also ping them via "
+    "POST /v1/support/topup-request, or use a different model."
 )
+
+# Machine-readable hint carried next to PROVIDER_CAPACITY_MESSAGE in every error
+# envelope (OpenAI-style ``error.action``, Anthropic-style ``error.action``, and
+# the mid-stream SSE error). Clients that know it can offer a "ping the team"
+# button; SDKs ignore unknown fields.
+PROVIDER_BUDGET_ACTION_TYPE = "notify_admins"
+TOPUP_REQUEST_ENDPOINT = "/v1/support/topup-request"
+
+
+# The exact HTTPException detail provider_failover.map_provider_error raises for a
+# provider account out of budget (its 402 arm). Lets error renderers that only see
+# that string recognise the condition.
+PROVIDER_CAPACITY_DETAIL_RE = re.compile(
+    r"^Provider '(?P<provider>[^']{1,100})' capacity limit reached for model "
+    r"'(?P<model>[^']{1,300})'\.$"
+)
+
+
+def provider_budget_action() -> dict[str, str]:
+    """A fresh copy of the action hint (callers may mutate what they embed)."""
+    return {
+        "type": PROVIDER_BUDGET_ACTION_TYPE,
+        "endpoint": TOPUP_REQUEST_ENDPOINT,
+        "method": "POST",
+    }
+
 
 # Closed vocabulary of operator-facing reasons for provider budget exhaustion.
 #
@@ -2416,6 +2445,32 @@ class DetailedErrorFactory:
         )
 
         return ErrorResponse(error=error)
+
+    @staticmethod
+    def provider_out_of_credit(
+        provider: str,
+        model: str,
+        request_id: str | None = None,
+    ) -> ErrorResponse:
+        """402 for one of OUR provider accounts being out of credit or over its limit.
+
+        Same envelope as ``provider_error`` (code PROVIDER_ERROR, so existing
+        parsers keep working) with the masked PROVIDER_CAPACITY_MESSAGE and the
+        ``action`` hint pointing at POST /v1/support/topup-request.
+        """
+        response = DetailedErrorFactory.provider_error(
+            provider=provider,
+            model=model,
+            provider_message=PROVIDER_CAPACITY_MESSAGE,
+            status_code=402,
+            request_id=request_id,
+        )
+        response.error.action = provider_budget_action()
+        response.error.suggestions = [
+            "Use a different model",
+            f"Ping the Gatewayz team: POST {TOPUP_REQUEST_ENDPOINT}",
+        ]
+        return response
 
     @staticmethod
     def provider_timeout(

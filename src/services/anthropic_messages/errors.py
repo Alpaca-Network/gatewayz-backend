@@ -14,12 +14,49 @@ from typing import Any
 from fastapi import HTTPException
 
 
-def anthropic_error(status_code: int, error_type: str, message: str) -> HTTPException:
-    """Errors in Anthropic's envelope, so Anthropic SDKs parse them correctly."""
-    return HTTPException(
-        status_code=status_code,
-        detail={"type": "error", "error": {"type": error_type, "message": message}},
-    )
+def anthropic_error(
+    status_code: int,
+    error_type: str,
+    message: str,
+    action: dict[str, Any] | None = None,
+) -> HTTPException:
+    """Errors in Anthropic's envelope, so Anthropic SDKs parse them correctly.
+
+    ``action`` (optional) is a machine-readable next step, e.g. the
+    notify_admins hint on a provider account out of credit. Anthropic SDKs
+    ignore fields they do not know.
+    """
+    error: dict[str, Any] = {"type": error_type, "message": message}
+    if action:
+        error["action"] = action
+    return HTTPException(status_code=status_code, detail={"type": "error", "error": error})
+
+
+def known_action(action: Any) -> dict[str, str] | None:
+    """Our own action hint, rebuilt, when ``action`` names one; else None.
+
+    Only hints the gateway itself emits are passed on, so nothing a provider
+    put in an error body can ride along into the client's envelope.
+    """
+    from src.utils.errors import PROVIDER_BUDGET_ACTION_TYPE, provider_budget_action
+
+    if isinstance(action, dict) and action.get("type") == PROVIDER_BUDGET_ACTION_TYPE:
+        return provider_budget_action()
+    return None
+
+
+def detail_action(exc: HTTPException) -> dict[str, str] | None:
+    """The gateway's action hint carried by an HTTPException detail, if any."""
+    from src.utils.errors import PROVIDER_CAPACITY_DETAIL_RE, provider_budget_action
+
+    detail = exc.detail
+    if isinstance(detail, dict):
+        inner = detail.get("error")
+        if isinstance(inner, dict):
+            return known_action(inner.get("action"))
+    elif isinstance(detail, str) and PROVIDER_CAPACITY_DETAIL_RE.match(detail):
+        return provider_budget_action()
+    return None
 
 
 def detail_message(exc: HTTPException) -> str:
@@ -166,8 +203,16 @@ def to_anthropic_error(exc: HTTPException) -> HTTPException:
     message = detail_message(exc)
     if is_plan_period_limit(exc.status_code, message):
         return anthropic_error(402, "invalid_request_error", plan_limit_message(message))
+    action = detail_action(exc)
+    if action and isinstance(exc.detail, str):
+        # map_provider_error's bare "capacity limit reached" string: give the
+        # caller the same words as every other provider-out-of-credit error.
+        from src.utils.errors import PROVIDER_CAPACITY_MESSAGE
+
+        message = PROVIDER_CAPACITY_MESSAGE
     return anthropic_error(
         exc.status_code,
         anthropic_error_type(exc.status_code, detail_code(exc)),
         safe_error_message(message),
+        action,
     )
