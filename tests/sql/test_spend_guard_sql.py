@@ -88,19 +88,22 @@ def _usage(cur, user_id):
     return dict(zip(cols, row, strict=True)) if row else None
 
 
+CLAIM = "SELECT public.spend_guard_claim_alert(%s::text, %s::text, %s::integer, %s::numeric)"
+
+
 def test_claim_alert_dedupes_within_cooldown(db):
     with db.cursor() as cur:
         args = ("unbacked_usage", f"user:{secrets.token_hex(4)}", 3600, 12.5)
-        cur.execute("SELECT public.spend_guard_claim_alert(%s, %s, %s, %s)", args)
+        cur.execute(CLAIM, args)
         assert cur.fetchone()[0] is True
-        cur.execute("SELECT public.spend_guard_claim_alert(%s, %s, %s, %s)", args)
+        cur.execute(CLAIM, args)
         assert cur.fetchone()[0] is False
         cur.execute(
             "UPDATE public.spend_guard_alerts SET last_sent_at = now() - interval '2 hours'"
             " WHERE kind = %s AND subject = %s",
             args[:2],
         )
-        cur.execute("SELECT public.spend_guard_claim_alert(%s, %s, %s, %s)", args)
+        cur.execute(CLAIM, args)
         assert cur.fetchone()[0] is True
         cur.execute(
             "SELECT sent_count FROM public.spend_guard_alerts WHERE kind = %s AND subject = %s",

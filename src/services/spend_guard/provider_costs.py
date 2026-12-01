@@ -58,9 +58,8 @@ STATUS_ERROR = "error"
 # Provider slugs (providers.slug) Gatewayz routes to that have no cost API
 # wired into the spend guard. Any other slug seen with recorded cost is added
 # at run time, so a new provider is never silently skipped.
-UNVERIFIABLE_PROVIDERS: dict[str, str] = {
-    slug: "no provider cost API integrated"
-    for slug in (
+UNVERIFIABLE_PROVIDERS: dict[str, str] = dict.fromkeys(
+    (
         "google-vertex",
         "xai",
         "deepseek",
@@ -78,8 +77,9 @@ UNVERIFIABLE_PROVIDERS: dict[str, str] = {
         "featherless",
         "openrouter",
         "opencode",
-    )
-}
+    ),
+    "no provider cost API integrated",
+)
 
 
 class ProviderCostError(Exception):
