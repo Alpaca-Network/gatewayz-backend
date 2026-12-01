@@ -28,7 +28,8 @@ def user_balance(user: dict[str, Any]) -> float:
 async def precheck_credits(
     api_key: str, estimated_cost: float, billing_ref: str | None = None
 ) -> dict[str, Any]:
-    """Return the user, or raise 401 (unknown key) / 402 (cannot afford).
+    """Return the user, or raise 401 (unknown key) / 402 (cannot afford, or
+    the key's spending cap is reached).
 
     Requires a strictly positive balance that covers ``estimated_cost``. With
     discount credits billing on and a ``billing_ref`` (the key the
@@ -37,6 +38,12 @@ async def precheck_credits(
     user = await asyncio.to_thread(users_module.get_user, api_key)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid API key")
+    # Per-key dollar cap first (no DB call for an uncapped key): a capped key
+    # that is spent, or cannot cover this estimate, is refused with 402
+    # key_spend_limit_reached and never triggers a card top-up.
+    from src.services.billing.key_spend_limit import enforce_key_spend_for_cost
+
+    await enforce_key_spend_for_cost(user, estimated_cost)
     balance = user_balance(user)
     from src.services.discount_credits.billing import discount_aware_credits_async
 

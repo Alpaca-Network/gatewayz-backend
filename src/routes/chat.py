@@ -376,6 +376,49 @@ async def _enforce_daily_limit_preflight(user: dict) -> None:
         ) from e
 
 
+async def _enforce_key_spend_limit(user: dict, req: ProxyRequest, request: Request | None) -> None:
+    """Per-API-key dollar cap (api_keys_new.spend_limit_usd).
+
+    402 key_spend_limit_reached once the key has spent its cap this period, 503
+    if a capped key's spend cannot be read (fail closed). Otherwise max_tokens is
+    lowered so this request's maximum cost fits what is left under the cap. No DB
+    call for a key without a cap.
+    """
+    from src.services.billing.key_spend_limit import (
+        enforce_key_spend_limit,
+        key_cap,
+        key_spend_limit_error,
+    )
+
+    remaining = await enforce_key_spend_limit(user)
+    if remaining is None:
+        return
+    from src.services.billing.credit_precheck import estimate_and_check_credits
+
+    check = estimate_and_check_credits(
+        model_id=req.model,
+        messages=[m.model_dump(exclude_none=True) for m in req.messages],
+        user_credits=remaining,
+        max_tokens=getattr(req, "max_tokens", None),
+        tools=req.tools,
+        tool_choice=req.tool_choice,
+        input_tokens_floor=input_tokens_floor(request),
+    )
+    if not check["allowed"]:
+        limit, period = key_cap(user)
+        raise key_spend_limit_error(limit, period, remaining=remaining)
+    capped = check.get("capped_max_tokens")
+    if capped is not None:
+        logger.info(
+            "max_tokens lowered to fit the key's spending limit (user=%s, key_id=%s): %s -> %s",
+            user.get("id"),
+            user.get("key_id"),
+            check.get("original_max_tokens"),
+            capped,
+        )
+        req.max_tokens = capped
+
+
 async def _log_post_usage_plan_check(user_id: int, total_tokens: int, environment_tag: str) -> None:
     """Post-response plan check: log an overage, never fail the (paid) request."""
     try:
@@ -413,6 +456,7 @@ for _timed_name in (
     "_ensure_plan_capacity",
     "discount_aware_credits_async",
     "_enforce_daily_limit_preflight",
+    "_enforce_key_spend_limit",
     "get_model_pricing_async",
     "inject_conversation_history",
     "resolve_model_routing",
@@ -744,6 +788,13 @@ async def chat_completions(
                     rate_limit_headers=get_rate_limit_headers(rl_pre),
                 )
             concurrency_slot_held = should_release_concurrency
+
+        # Per-key dollar spending cap, BEFORE the balance check: the request is
+        # refused (402) once the key has spent its cap, and max_tokens shrinks to
+        # what is left, so the balance check, holds and auto top-up below all see
+        # the bounded request. /v1/messages and /v1/completions run through here.
+        if not is_anonymous and not trial.get("is_trial", False) and not is_free_model(req.model):
+            await _enforce_key_spend_limit(user, req, request)
 
         # Credit check (only for authenticated non-trial users)
         # Uses cost-based pre-check instead of simple balance > 0

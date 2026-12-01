@@ -26,6 +26,7 @@ from src.db.users import deduct_credits, get_user, record_usage
 from src.security.deps import get_api_key
 from src.security.inference_gates import enforce_subscription_status_gate
 from src.services.billing.billing_ref import resolve_billing_ref
+from src.services.billing.key_spend_limit import enforce_key_spend_for_cost
 from src.services.connection_pool import get_openai_pooled_client
 from src.utils.ai_tracing import AIRequestType, AITracer
 from src.utils.rate_limit_guard import enforce_request_rate_limit
@@ -366,6 +367,9 @@ async def create_transcription(
             user.get("purchased_credits") or 0
         )
         required_credits = estimated_cost * 1.1
+        # Per-key dollar cap (no DB call for an uncapped key): 402
+        # key_spend_limit_reached when spent or this estimate exceeds what is left.
+        await enforce_key_spend_for_cost(user, estimated_cost)
         from src.services.discount_credits.billing import discount_aware_credits_async
 
         # List-price capacity incl. this request's held discount credits
@@ -642,6 +646,9 @@ async def create_transcription_base64(
             user.get("purchased_credits") or 0
         )
         required_credits = estimated_cost * 1.1
+        # Per-key dollar cap (no DB call for an uncapped key): 402
+        # key_spend_limit_reached when spent or this estimate exceeds what is left.
+        await enforce_key_spend_for_cost(user, estimated_cost)
         from src.services.discount_credits.billing import discount_aware_credits_async
 
         # List-price capacity incl. this request's held discount credits

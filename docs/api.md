@@ -491,9 +491,16 @@ Create a new API key for the user.
   "scope_permissions": {
     "read": ["*"],
     "write": ["*"]
-  }
+  },
+  "spend_limit_usd": 20,
+  "spend_limit_period": "monthly"
 }
 ```
+
+`spend_limit_usd` (optional, > 0 and at most 100000) is a dollar spending cap for the
+key over `spend_limit_period` (`daily`, `monthly` (default) or `total`; UTC). Once the
+key has spent it, paid inference requests with that key get HTTP 402 with error code
+`key_spend_limit_reached`. It is separate from `max_requests`, the key's request cap.
 
 **Response:**
 ```json
@@ -525,6 +532,9 @@ Get all API keys for the current user.
       "api_key": "gw_live_...",
       "environment_tag": "live",
       "is_active": true,
+      "spend_limit_usd": 20.0,
+      "spend_limit_period": "monthly",
+      "spend_used_usd": 3.42,
       "created_at": "2024-01-01T00:00:00Z"
     }
   ],
@@ -547,6 +557,9 @@ Update an existing API key.
   "is_active": true
 }
 ```
+
+Send `"spend_limit_usd": 50` to set or change the key's dollar cap, `null` to remove
+it, and `"spend_limit_period"` to change its window. Omitted fields are left as they are.
 
 **Response:**
 ```json

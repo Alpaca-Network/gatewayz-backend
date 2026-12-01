@@ -196,13 +196,21 @@ def find_user_row(client, api_key: str, columns: str = "*") -> dict[str, Any] | 
     return find_legacy_user_row(client, api_key, columns)
 
 
-def resolve_user_id(client, api_key: str) -> int | None:
-    """User id for this key (api_keys_new by hash, then legacy column)."""
+def resolve_key_owner(client, api_key: str) -> tuple[int | None, int | None]:
+    """``(user_id, api_keys_new id)`` for this key, in the queries resolve_user_id makes.
+
+    The key id is None for a key found only through the legacy users column.
+    """
     key_row = find_key_row(client, api_key, "id, user_id")
     if key_row and key_row.get("user_id") is not None:
-        return key_row["user_id"]
+        return key_row["user_id"], key_row.get("id")
     legacy = find_legacy_user_row(client, api_key, "id")
-    return legacy.get("id") if legacy else None
+    return (legacy.get("id") if legacy else None), None
+
+
+def resolve_user_id(client, api_key: str) -> int | None:
+    """User id for this key (api_keys_new by hash, then legacy column)."""
+    return resolve_key_owner(client, api_key)[0]
 
 
 def plaintext_from_row(row: dict[str, Any] | None) -> str | None:

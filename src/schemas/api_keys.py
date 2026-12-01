@@ -14,6 +14,10 @@ class CreateApiKeyRequest(BaseModel):
     action: str = "create"
     # "validator" = no-logging mode (src/services/key_purpose.py); None/"general" = normal.
     purpose: str | None = None
+    # Dollar spending cap (src/services/billing/key_spend_limit.py). None = no cap.
+    spend_limit_usd: float | None = None
+    # "daily" | "monthly" | "total"; defaults to "monthly".
+    spend_limit_period: str | None = None
 
 
 class ApiKeyResponse(BaseModel):
@@ -38,6 +42,10 @@ class ApiKeyResponse(BaseModel):
     updated_at: str | None = None
     last_used_at: str | None = None
     purpose: str = "general"
+    spend_limit_usd: float | None = None
+    spend_limit_period: str = "monthly"
+    # Spent in the current period; only computed for a key with a cap.
+    spend_used_usd: float | None = None
 
 
 class ListApiKeysResponse(BaseModel):
@@ -69,6 +77,10 @@ class UpdateApiKeyRequest(BaseModel):
     environment_tag: str | None = None
     # "validator" turns no-logging mode on; "general" turns it off; None leaves it.
     purpose: str | None = None
+    # A number sets the dollar cap; an explicit null clears it; omitted leaves it.
+    spend_limit_usd: float | None = None
+    # "daily" | "monthly" | "total"; None/omitted leaves it.
+    spend_limit_period: str | None = None
 
 
 class UpdateApiKeyResponse(BaseModel):

@@ -91,6 +91,18 @@ def get_transaction_summary(*args, **kwargs):
     return credit_transactions_module.get_transaction_summary(*args, **kwargs)
 
 
+def _key_spend_fields(user: dict) -> dict:
+    """``key_spend_limit_usd`` / ``_period`` / ``_used_usd`` for the calling key."""
+    from src.services.billing.key_spend_limit import key_spend_summary
+
+    summary = key_spend_summary(user)
+    return {
+        "key_spend_limit_usd": summary["spend_limit_usd"],
+        "key_spend_limit_period": summary["spend_limit_period"],
+        "key_spend_used_usd": summary["spend_used_usd"],
+    }
+
+
 @router.get("/user/balance", tags=["authentication"])
 async def get_user_balance(
     api_key: str = Depends(get_api_key),
@@ -125,6 +137,9 @@ async def get_user_balance(
                 "credits": total_dollars,  # 1 credit = $1, no conversion
                 "status": "active",
                 "user_id": user.get("id"),
+                # This key's own dollar cap (None when it has none; the spend
+                # lookup runs only for a capped key).
+                **_key_spend_fields(user),
             }
     except HTTPException:
         raise
