@@ -246,5 +246,11 @@ class OpenAIChatAdapter(BaseChatAdapter):
                     "type": "internal_error",
                 }
             }
+            from src.services.provider_failover import ProviderCredentialsUnavailable
+
+            if isinstance(e, ProviderCredentialsUnavailable):
+                # Our own envelope, as the non-streaming path returns it, rather
+                # than the exception's "503: {...}" repr.
+                error_chunk = {"error": dict(e.detail["error"])}
             yield f"data: {json.dumps(error_chunk)}\n\n"
             yield "data: [DONE]\n\n"

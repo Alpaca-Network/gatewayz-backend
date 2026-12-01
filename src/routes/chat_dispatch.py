@@ -36,11 +36,14 @@ from src.services.prometheus_metrics import (  # noqa: F401
     tokens_used,
 )
 from src.services.provider_failover import (  # noqa: F401
+    UpstreamCredentialRejected,
     build_provider_failover_chain,
     enforce_model_failover_rules,
     filter_by_circuit_breaker,
     map_provider_error,
+    provider_credentials_unavailable,
     restrict_chain_for_zero_balance_free_model,
+    select_failover_error,
     should_failover,
 )
 from src.utils.ai_tracing import AIRequestType, AITracer  # noqa: F401
@@ -65,6 +68,18 @@ def _maybe_record_402(provider: str, status_code: int) -> None:
             record_provider_402(provider)
         except Exception:
             pass
+
+
+def _map_attempt_error(provider: str, model: str, exc: Exception) -> HTTPException:
+    """map_provider_error, with a rejected platform key as 503 provider_unavailable.
+
+    Used where no BYOK key can be in play (anonymous callers) or where the
+    exception was not already classified by ChatInferenceHandler.
+    """
+    http_exc = map_provider_error(provider, model, exc)
+    if isinstance(http_exc, UpstreamCredentialRejected):
+        return provider_credentials_unavailable(provider, model)
+    return http_exc
 
 
 async def _aclose_quiet(agen) -> None:
@@ -134,6 +149,10 @@ async def dispatch_streaming(
         async def _auth_stream_attempts():
             _adapter = OpenAIChatAdapter()
             last_exc = None
+            # Every attempt's error, so the one finally raised is chosen by
+            # select_failover_error: a fallback's "model not found" must not
+            # replace the reason the primary failed.
+            _attempt_errors: list[HTTPException] = []
 
             for _idx, _attempt_provider in enumerate(provider_chain):
                 _is_last = _idx == len(provider_chain) - 1
@@ -183,8 +202,11 @@ async def dispatch_streaming(
                             f"failing over ({_idx + 1}/{len(provider_chain)})"
                         )
                         last_exc = _http_exc
+                        _attempt_errors.append(_http_exc)
                         continue
-                    raise
+                    if _content_started:
+                        raise
+                    raise select_failover_error([*_attempt_errors, _http_exc])
 
                 except Exception as _exc:
                     if not _content_started and not _is_last:
@@ -194,14 +216,18 @@ async def dispatch_streaming(
                             f"failing over ({_idx + 1}/{len(provider_chain)})"
                         )
                         last_exc = map_provider_error(_attempt_provider, original_model, _exc)
+                        _attempt_errors.append(last_exc)
                         continue
                     if isinstance(_exc, HTTPException):
                         raise
-                    raise map_provider_error(_attempt_provider, original_model, _exc) from _exc
+                    _mapped = map_provider_error(_attempt_provider, original_model, _exc)
+                    if not _content_started:
+                        _mapped = select_failover_error([*_attempt_errors, _mapped])
+                    raise _mapped from _exc
 
             # All providers exhausted
             if last_exc:
-                raise last_exc
+                raise select_failover_error(_attempt_errors) or last_exc
 
         # Prepare response headers
         stream_headers = {}
@@ -245,7 +271,7 @@ async def dispatch_streaming(
         _billing_ref = getattr(getattr(request, "state", None), "billing_ref", None)
         optional = scrub_upstream_kwargs(optional, billing_ref=_billing_ref)
 
-        last_http_exc = None
+        attempt_errors: list[HTTPException] = []
         for idx, attempt_provider in enumerate(provider_chain):
             attempt_model = transform_model_id(original_model, attempt_provider)
             if attempt_model != original_model:
@@ -389,9 +415,9 @@ async def dispatch_streaming(
                         endpoint="/v1/chat/completions",
                         request_id=request_id,
                     )
-                http_exc = map_provider_error(attempt_provider, request_model, exc)
+                http_exc = _map_attempt_error(attempt_provider, request_model, exc)
 
-                last_http_exc = http_exc
+                attempt_errors.append(http_exc)
 
                 # Record 402 for provider credit monitoring BEFORE failover
                 # (must run before should_failover/continue skips past it)
@@ -435,9 +461,10 @@ async def dispatch_streaming(
                         provider_chain.extend(new_providers)
                         continue
 
-                raise http_exc
+                raise select_failover_error(attempt_errors)
 
-        raise last_http_exc or HTTPException(status_code=502, detail="Upstream error")
+        final_error = select_failover_error(attempt_errors)
+        raise final_error or HTTPException(status_code=502, detail="Upstream error")
 
 
 async def dispatch_non_streaming(
@@ -462,7 +489,11 @@ async def dispatch_non_streaming(
     from src.routes import chat as _chat  # resolve patched provider fns
 
     processed = None
-    last_http_exc = None
+    # Every failed attempt's error, in order. What is finally raised comes from
+    # select_failover_error: a fallback's "model not found" must not replace the
+    # reason the primary failed (production 2026-12-01: a revoked Anthropic key
+    # reached callers as "400 Model 'anthropic/...' not found").
+    attempt_errors: list[HTTPException] = []
 
     # Use unified handler for authenticated non-streaming requests, with failover
     # across provider_chain — mirrors dispatch_streaming's _auth_stream_with_failover
@@ -564,7 +595,6 @@ async def dispatch_non_streaming(
                 logger.info(
                     f"[Unified Handler] Successfully processed request: provider={provider}, model={model}"
                 )
-                last_http_exc = None
                 break  # success — stop the failover loop
 
             except Exception as exc:
@@ -579,13 +609,14 @@ async def dispatch_non_streaming(
                     else map_provider_error(attempt_provider, original_model, exc)
                 )
 
+                attempt_errors.append(http_exc)
+
                 if not is_last and should_failover(http_exc):
                     logger.warning(
                         f"[Unified Handler] Provider '{attempt_provider}' failed "
                         f"(HTTP {http_exc.status_code}) for model {original_model}, "
                         f"failing over ({idx + 1}/{len(provider_chain)})"
                     )
-                    last_http_exc = http_exc
                     processed = None
                     continue
 
@@ -594,7 +625,7 @@ async def dispatch_non_streaming(
                     f"{original_model}: {type(exc).__name__}: {exc}",
                     exc_info=True,
                 )
-                raise http_exc
+                raise select_failover_error(attempt_errors)
     else:
         # Anonymous users: keep existing provider routing logic
         #
@@ -733,9 +764,9 @@ async def dispatch_non_streaming(
                     )
                 else:
                     logger.error("Unexpected upstream error (%s): %s", attempt_provider, exc)
-                http_exc = map_provider_error(attempt_provider, request_model, exc)
+                http_exc = _map_attempt_error(attempt_provider, request_model, exc)
 
-                last_http_exc = http_exc
+                attempt_errors.append(http_exc)
 
                 # Record 402 for provider credit monitoring BEFORE failover
                 _maybe_record_402(attempt_provider, http_exc.status_code)
@@ -778,9 +809,10 @@ async def dispatch_non_streaming(
                         provider_chain.extend(new_providers)
                         continue
 
-                raise http_exc
+                raise select_failover_error(attempt_errors)
 
     if processed is None:
-        raise last_http_exc or HTTPException(status_code=502, detail="Upstream error")
+        final_error = select_failover_error(attempt_errors)
+        raise final_error or HTTPException(status_code=502, detail="Upstream error")
 
     return processed, provider, model

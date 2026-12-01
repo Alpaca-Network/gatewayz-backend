@@ -52,6 +52,10 @@ _NOT_FOUND_PATTERNS = (
 _RATE_LIMIT_PATTERNS = ("rate limit", "too many requests", "rate_limited")
 # Substrings that indicate an auth/config problem — a SOFT failure (never hide).
 _AUTH_PATTERNS = ("unauthorized", "authentication", "api key")
+# Our own answer when a provider rejects Gatewayz's key (503 provider_unavailable).
+# Checked BEFORE the not-found patterns: a rejected key says nothing about whether
+# the model exists, and OpenRouter words a revoked key as "401 User not found".
+_CREDENTIAL_PATTERNS = ("rejected gatewayz's credentials", "provider_unavailable")
 
 
 def classify_probe_result(status: str, status_code: int | None, error: str | None) -> str:
@@ -79,11 +83,15 @@ def classify_probe_result(status: str, status_code: int | None, error: str | Non
         return "soft"
 
     if s == "fail":
+        # Credential problems first: they are ours to fix, never evidence that
+        # the model is gone, even when the body happens to say "not found".
+        if status_code in (401, 403) or any(p in err for p in _CREDENTIAL_PATTERNS):
+            return "soft"
         if status_code == 404 or any(p in err for p in _NOT_FOUND_PATTERNS):
             return "hard_fail"
         if status_code == 429 or any(p in err for p in _RATE_LIMIT_PATTERNS):
             return "soft"
-        if status_code in (401, 403) or any(p in err for p in _AUTH_PATTERNS):
+        if any(p in err for p in _AUTH_PATTERNS):
             return "soft"
         # 5xx is NOT evidence a model is dead. Hiding a model asserts it does not
         # exist, and only a 404 / explicit not-found body supports that claim. A
@@ -102,6 +110,8 @@ def classify_probe_result(status: str, status_code: int | None, error: str | Non
     if s == "error":
         # Transport/exception errors are soft unless the text clearly says the
         # model does not exist (e.g. "No endpoints found for model X").
+        if any(p in err for p in _CREDENTIAL_PATTERNS):
+            return "soft"
         if any(p in err for p in _NOT_FOUND_PATTERNS):
             return "hard_fail"
         return "soft"
@@ -126,7 +136,11 @@ def _precise_status(outcome: str, status_code: int | None, error: str | None) ->
     # soft
     if status_code == 429 or any(p in err for p in _RATE_LIMIT_PATTERNS):
         return "rate_limited"
-    if status_code in (401, 403) or any(p in err for p in _AUTH_PATTERNS):
+    if (
+        status_code in (401, 403)
+        or any(p in err for p in _AUTH_PATTERNS)
+        or any(p in err for p in _CREDENTIAL_PATTERNS)
+    ):
         return "unauthorized"
     return "error"
 
