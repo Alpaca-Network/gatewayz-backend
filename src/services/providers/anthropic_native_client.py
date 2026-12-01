@@ -63,11 +63,21 @@ _STOP_REASON_MAP = {
 }
 
 
-def _headers() -> dict[str, str]:
-    if not Config.ANTHROPIC_API_KEY:
+def _api_key() -> str:
+    """The key for this upstream call: the customer's own Anthropic key when
+    one is bound for the request (BYOK -- taking it is what lets the request
+    be billed at the BYOK fee), else the platform key."""
+    from src.services.byok import get_byok_key_for
+
+    key = get_byok_key_for("anthropic") or Config.ANTHROPIC_API_KEY
+    if not key:
         raise ValueError("Anthropic API key not configured")
+    return key
+
+
+def _headers() -> dict[str, str]:
     return {
-        "x-api-key": Config.ANTHROPIC_API_KEY,
+        "x-api-key": _api_key(),
         "anthropic-version": ANTHROPIC_VERSION,
         "content-type": "application/json",
     }

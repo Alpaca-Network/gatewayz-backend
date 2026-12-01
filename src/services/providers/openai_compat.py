@@ -82,7 +82,15 @@ class OpenAICompatAdapter:
     # -- client acquisition -------------------------------------------------
 
     def _get_client(self) -> Any:
-        api_key = getattr(Config, self.cfg.api_key_env, None)
+        # A customer's own key (BYOK) bound for this provider is used with a
+        # client built here. Read it only on that path: taking it marks the
+        # request as served on the customer's key (billed at the BYOK fee).
+        byok_key = None
+        if self.cfg.client_factory is None:
+            from src.services.byok import get_byok_key_for
+
+            byok_key = get_byok_key_for(self.cfg.slug)
+        api_key = byok_key or getattr(Config, self.cfg.api_key_env, None)
         if not api_key:
             raise ValueError(f"{self.name} API key not configured")
         if self.cfg.client_factory is not None:

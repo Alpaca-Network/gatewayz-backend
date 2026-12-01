@@ -442,6 +442,9 @@ async def handle_credits_and_usage(
                         "request_id": request_id,
                     },
                     request_id,
+                    # Charged after the response was produced: never left
+                    # unbilled for a short balance (see deduct_credits).
+                    allow_debt=True,
                 )
 
                 # CRITICAL: Once deduct_credits succeeds, mark as successful immediately

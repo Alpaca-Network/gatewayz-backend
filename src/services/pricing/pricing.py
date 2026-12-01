@@ -77,6 +77,98 @@ def is_high_value_model(model_id: str, normalized_id: str = "") -> bool:
     return any(pattern in h for h in haystacks for pattern in HIGH_VALUE_MODEL_PATTERNS)
 
 
+# Price floors for high-value models (per token, USD). A catalog price below
+# them is a data error (a unit slip, a placeholder, a zeroed row), not a real
+# price: billing a Claude request at it would charge next to nothing while the
+# provider bill stays full. Floors sit well under the cheapest real rate.
+#   Claude: input $0.05/1M, output $0.25/1M (cheapest: Haiku 5.5 $0.10/$0.50).
+#   Other high-value families: the dearer of the two rates >= $0.10/1M.
+CLAUDE_MIN_PROMPT_PER_TOKEN = 5e-8
+CLAUDE_MIN_COMPLETION_PER_TOKEN = 2.5e-7
+HIGH_VALUE_MIN_RATE_PER_TOKEN = 1e-7
+
+
+def high_value_price_below_floor(model_id: str, normalized_id: str, pricing: dict | None) -> bool:
+    """True when `pricing` for a high-value model is below that model's floor."""
+    if not pricing or not is_high_value_model(model_id, normalized_id):
+        return False
+    try:
+        prompt = float(pricing.get("prompt") or 0)
+        completion = float(pricing.get("completion") or 0)
+    except (TypeError, ValueError):
+        return True
+    ids = f"{model_id} {normalized_id}".lower()
+    if "claude" in ids:
+        return (
+            prompt < CLAUDE_MIN_PROMPT_PER_TOKEN or completion < CLAUDE_MIN_COMPLETION_PER_TOKEN
+        )
+    return max(prompt, completion) < HIGH_VALUE_MIN_RATE_PER_TOKEN
+
+
+def _usable_price(model_id: str, normalized_id: str, pricing: dict | None, step: str) -> bool:
+    """A resolved price may be used unless it is a high-value model's price
+    below the floor; such a price is skipped (the next source is tried, and a
+    high-value model with no usable price is refused) and alerted on."""
+    if not pricing:
+        return False
+    if not high_value_price_below_floor(model_id, normalized_id, pricing):
+        return True
+    message = (
+        f"HIGH_VALUE_PRICE_BELOW_FLOOR: ignoring {step} price for {model_id} "
+        f"(normalized {normalized_id}): prompt={pricing.get('prompt')}, "
+        f"completion={pricing.get('completion')}, source={pricing.get('source')}"
+    )
+    logger.error(message)
+    try:
+        import sentry_sdk
+
+        sentry_sdk.capture_message(message, level="error")
+    except Exception:
+        pass
+    return False
+
+
+# Long-context price tiers: when a request's prompt (cached input included)
+# exceeds the threshold, every token of it is billed at the base rates times
+# the multiplier. Claude Haiku 5.5: $0.10/$0.50 per 1M up to 100K prompt
+# tokens, $0.50/$2.50 beyond.
+LONG_CONTEXT_TIERS: tuple[tuple[tuple[str, ...], int, float], ...] = (
+    (("claude-haiku-5-5", "claude-haiku-5.5"), 100_000, 5.0),
+)
+
+
+def apply_long_context_tier(model_id: str, pricing: dict, prompt_tokens: int) -> dict:
+    """`pricing` with the long-context tier applied when `prompt_tokens`
+    crosses the model's threshold; `pricing` unchanged otherwise."""
+    if not pricing or not model_id:
+        return pricing
+    lowered = model_id.lower()
+    for markers, threshold, multiplier in LONG_CONTEXT_TIERS:
+        if any(m in lowered for m in markers) and (prompt_tokens or 0) > threshold:
+            tiered = dict(pricing)
+            for key in ("prompt", "completion", "cache_read", "cache_write"):
+                value = tiered.get(key)
+                if value not in (None, ""):
+                    try:
+                        tiered[key] = float(value) * multiplier
+                    except (TypeError, ValueError):
+                        pass
+            tiered["long_context_tier"] = True
+            return tiered
+    return pricing
+
+
+def _manual_candidates(candidate_ids: set[str]) -> list[str]:
+    """Candidate ids for the manual price list: each provider-prefixed id, and
+    for a bare Claude id its ``anthropic/`` form (so a Claude model always has
+    the manual list as its fallback)."""
+    out = [c for c in candidate_ids if "/" in c]
+    for c in candidate_ids:
+        if "/" not in c and "claude" in c.lower():
+            out.append(f"anthropic/{c}")
+    return sorted(set(out))
+
+
 def _build_reverse_transform_lookup() -> dict[str, str]:
     """
     Build a reverse lookup from provider-native model IDs back to canonical IDs.
@@ -667,7 +759,7 @@ def get_model_pricing(model_id: str) -> dict[str, float]:
         # Step 2: Try database pricing
         try:
             db_pricing = _get_pricing_from_database(model_id, candidate_ids)
-            if db_pricing:
+            if _usable_price(model_id, normalized_model_id, db_pricing, "database"):
                 # Cache the database result using NORMALIZED key - with thread safety
                 with _pricing_cache_lock:
                     _pricing_cache[cache_key] = {"data": db_pricing, "timestamp": time.time()}
@@ -684,7 +776,7 @@ def get_model_pricing(model_id: str) -> dict[str, float]:
             from src.services.pricing.pricing_lookup import get_model_pricing as _lookup_pricing
 
             # Infer gateway from model ID prefix (e.g. "openai/gpt-4o" → "openai")
-            for candidate in candidate_ids:
+            for candidate in _manual_candidates(candidate_ids):
                 if "/" in candidate:
                     gateway_guess = candidate.split("/")[0]
                     manual = _lookup_pricing(gateway_guess, candidate)
@@ -695,6 +787,10 @@ def get_model_pricing(model_id: str) -> dict[str, float]:
                             "found": True,
                             "source": "manual_json",
                         }
+                        if not _usable_price(
+                            model_id, normalized_model_id, manual_float, "manual"
+                        ):
+                            continue
                         with _pricing_cache_lock:
                             _pricing_cache[cache_key] = {
                                 "data": manual_float,
@@ -708,7 +804,7 @@ def get_model_pricing(model_id: str) -> dict[str, float]:
         # Step 4: Fallback to provider API cache (for resilience)
         try:
             cache_pricing = _get_pricing_from_cache_fallback(model_id, candidate_ids)
-            if cache_pricing:
+            if _usable_price(model_id, normalized_model_id, cache_pricing, "catalog cache"):
                 # Cache the fallback result using NORMALIZED key - with thread safety
                 with _pricing_cache_lock:
                     _pricing_cache[cache_key] = {"data": cache_pricing, "timestamp": time.time()}
@@ -889,7 +985,7 @@ async def get_model_pricing_async(model_id: str) -> dict[str, float]:
             db_pricing = await asyncio.to_thread(
                 _get_pricing_from_database, model_id, candidate_ids
             )
-            if db_pricing:
+            if _usable_price(model_id, normalized_model_id, db_pricing, "database"):
                 # Cache the database result using NORMALIZED key - with thread safety
                 with _pricing_cache_lock:
                     _pricing_cache[cache_key] = {"data": db_pricing, "timestamp": time.time()}
@@ -905,7 +1001,7 @@ async def get_model_pricing_async(model_id: str) -> dict[str, float]:
         try:
             from src.services.pricing.pricing_lookup import get_model_pricing as _lookup_pricing
 
-            for candidate in candidate_ids:
+            for candidate in _manual_candidates(candidate_ids):
                 if "/" in candidate:
                     gateway_guess = candidate.split("/")[0]
                     manual = await asyncio.to_thread(_lookup_pricing, gateway_guess, candidate)
@@ -916,6 +1012,10 @@ async def get_model_pricing_async(model_id: str) -> dict[str, float]:
                             "found": True,
                             "source": "manual_json",
                         }
+                        if not _usable_price(
+                            model_id, normalized_model_id, manual_float, "manual"
+                        ):
+                            continue
                         with _pricing_cache_lock:
                             _pricing_cache[cache_key] = {
                                 "data": manual_float,
@@ -931,7 +1031,7 @@ async def get_model_pricing_async(model_id: str) -> dict[str, float]:
             cache_pricing = await asyncio.to_thread(
                 _get_pricing_from_cache_fallback, model_id, candidate_ids
             )
-            if cache_pricing:
+            if _usable_price(model_id, normalized_model_id, cache_pricing, "catalog cache"):
                 # Cache the fallback result using NORMALIZED key
                 with _pricing_cache_lock:
                     _pricing_cache[cache_key] = {"data": cache_pricing, "timestamp": time.time()}
@@ -1101,7 +1201,7 @@ def calculate_cost_split(
     # linear in tokens (modulo the markup that's applied to the sum), the split is
     # proportional to per-token pricing × token count.
     try:
-        pricing = get_model_pricing(model_id)
+        pricing = apply_long_context_tier(model_id, get_model_pricing(model_id), prompt_tokens)
         prompt_cost = float(prompt_tokens) * float(pricing.get("prompt", 0.0))
         completion_cost = float(completion_tokens) * float(pricing.get("completion", 0.0))
         # Apply the same markup the total received (preserve sum invariant).
@@ -1144,6 +1244,12 @@ def calculate_cost(model_id: str, prompt_tokens: int, completion_tokens: int) ->
             model_id = model_id[:-5]
 
         pricing = get_model_pricing(model_id)
+        if high_value_price_below_floor(model_id, "", pricing):
+            raise ValueError(
+                f"Pricing for model '{model_id}' is below its floor. "
+                f"Request blocked to prevent under-billing."
+            )
+        pricing = apply_long_context_tier(model_id, pricing, prompt_tokens)
 
         # FIXED: Pricing is per single token, so just multiply (no division)
         prompt_cost = prompt_tokens * pricing["prompt"]
@@ -1279,6 +1385,12 @@ async def calculate_cost_async(model_id: str, prompt_tokens: int, completion_tok
             model_id = model_id[:-5]
 
         pricing = await get_model_pricing_async(model_id)
+        if high_value_price_below_floor(model_id, "", pricing):
+            raise ValueError(
+                f"Pricing for model '{model_id}' is below its floor. "
+                f"Request blocked to prevent under-billing."
+            )
+        pricing = apply_long_context_tier(model_id, pricing, prompt_tokens)
 
         # Pricing is per single token, so just multiply (no division)
         prompt_cost = prompt_tokens * pricing["prompt"]

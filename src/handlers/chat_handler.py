@@ -544,6 +544,7 @@ class ChatInferenceHandler:
         # What the paid balance can buy at list price once this request's
         # discount credits are counted (identity, no DB call, while disabled).
         from src.services.billing.credit_precheck import (
+            cache_write_multiplier,
             calculate_maximum_cost,
             input_tokens_floor,
         )
@@ -558,6 +559,7 @@ class ChatInferenceHandler:
             "tools": tools,
             "tool_choice": tool_choice,
             "input_tokens_floor": input_tokens_floor(self.request),
+            "cache_write_multiplier": cache_write_multiplier(self.request),
         }
         credit_capacity = user_credits
         if discount_enabled_for(self.user.get("id")):
@@ -729,6 +731,26 @@ class ChatInferenceHandler:
             logger.warning("[ChatHandler] BYOK bind failed for %s: %s", provider_name, e)
         return None
 
+    def _byok_served(self, token, provider_name: str) -> bool:
+        """True when the call bound by *token* ran on the customer's own key.
+
+        A key was bound but the provider client never took it (its client
+        reads only the platform key): the platform paid, so the request is
+        billed in full, not at the BYOK routing fee."""
+        if token is None:
+            return False
+        from src.services.byok import byok_key_used
+
+        if byok_key_used(token):
+            return True
+        logger.warning(
+            "[ChatHandler] BYOK key bound for provider=%s but its client used the "
+            "platform key; billing in full (user_id=%s)",
+            provider_name,
+            (self.user or {}).get("id"),
+        )
+        return False
+
     @staticmethod
     def _unbind_byok(token) -> None:
         if token is None:
@@ -825,8 +847,10 @@ class ChatInferenceHandler:
                     result = make_openrouter_request_openai(messages, model_id, **kwargs)
 
             # Record BYOK status only on success, so failover to a platform-key
-            # provider correctly reflects the provider that actually served.
-            self.is_byok = byok_token is not None
+            # provider correctly reflects the provider that actually served --
+            # and only when the provider client actually took the customer's
+            # key: a client that used the platform key is billed in full.
+            self.is_byok = self._byok_served(byok_token, provider_name)
             return result
         except HTTPException:
             # Re-raise HTTP exceptions (already formatted)
@@ -1168,8 +1192,9 @@ class ChatInferenceHandler:
                     stream = await make_openrouter_request_openai_stream_async(
                         messages, model_id, **kwargs
                     )
-            # Record BYOK status only on successful stream creation.
-            self.is_byok = byok_token is not None
+            # Record BYOK status only on successful stream creation, and only
+            # when the provider client took the customer's key.
+            self.is_byok = self._byok_served(byok_token, provider_name)
         except CircuitBreakerError as e:
             # Circuit breaker is open - provider temporarily unavailable
             logger.warning(
@@ -1273,13 +1298,12 @@ class ChatInferenceHandler:
             # BYOK request with no routing fee), so the hold is never settled.
             await self._release_discount_hold()
 
-        # The provider has already generated this response: with
-        # CREDIT_DEBT_ENABLED a balance too small for the final charge is
-        # charged in full and the rest recorded as an unpaid balance, instead
-        # of charging nothing. (Off: the call is exactly as before.)
-        from src.services.billing.credit_holds import debt_enabled
-
-        debt_kwargs = {"allow_debt": True} if debt_enabled() else {}
+        # The provider has already generated this response, so a balance too
+        # small for the final charge must never mean charging nothing: it is
+        # charged in full and the rest recorded as an unpaid balance
+        # (CREDIT_DEBT_ENABLED) or, with that off, the balance is drained to
+        # zero and the shortfall reported (see deduct_credits).
+        debt_kwargs = {"allow_debt": True}
 
         # Deduct credits
         try:

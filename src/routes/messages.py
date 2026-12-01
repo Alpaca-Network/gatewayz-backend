@@ -50,7 +50,10 @@ from src.services.anthropic_messages.tokens import (
     estimate_input_tokens,
 )
 from src.services.auth_rate_limiting import get_client_ip
-from src.services.billing.credit_precheck import INPUT_TOKENS_FLOOR_STATE
+from src.services.billing.credit_precheck import (
+    CACHE_WRITE_MULTIPLIER_STATE,
+    INPUT_TOKENS_FLOOR_STATE,
+)
 from src.services.claude_code_models import strip_claude_code_prefix
 from src.services.job_usage import JOB_BUSY, job_lease_of
 from src.services.job_usage_v2 import CONTENT_HASH_HEADER
@@ -61,6 +64,7 @@ from src.services.providers.anthropic_transformer import (
 )
 from src.utils.token_estimator import (
     estimate_request_input_tokens,
+    request_cache_write_multiplier,
     request_uses_one_hour_cache,
 )
 
@@ -278,6 +282,18 @@ async def create_message(
         )
         state.gatewayz_cache_ttl_1h = request_uses_one_hour_cache(
             req.messages, req.tools, req.system
+        )
+        # The pre-check prices cache writes at their real rate (1.25x five
+        # minutes, 2x one hour), including a top-level cache_control.
+        setattr(
+            state,
+            CACHE_WRITE_MULTIPLIER_STATE,
+            request_cache_write_multiplier(
+                req.messages,
+                req.tools,
+                req.system,
+                {"cache_control": (req.model_extra or {}).get("cache_control")},
+            ),
         )
 
     passthrough = _start_passthrough(req, request)

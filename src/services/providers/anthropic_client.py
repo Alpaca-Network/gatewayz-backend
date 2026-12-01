@@ -30,10 +30,9 @@ def get_anthropic_client():
     See: https://docs.anthropic.com/en/api/openai-sdk
     """
     try:
-        if not Config.ANTHROPIC_API_KEY:
-            raise ValueError("Anthropic API key not configured")
-
-        # Use pooled client for better performance
+        # Use pooled client for better performance. It takes a customer's own
+        # key (BYOK) when one is bound, else the platform key, and raises when
+        # neither is configured.
         return get_anthropic_pooled_client()
     except Exception as e:
         logger.error(f"Failed to initialize Anthropic client: {e}")

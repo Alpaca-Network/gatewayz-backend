@@ -531,13 +531,18 @@ def get_anthropic_pooled_client() -> OpenAI:
     Note: For native Anthropic API, use the anthropic SDK directly.
     See: https://docs.anthropic.com/en/api/openai-sdk
     """
-    if not Config.ANTHROPIC_API_KEY:
+    # A customer's own key (BYOK) bound for "anthropic" wins; get_pooled_client
+    # caches per api_key, so it gets its own client (no cross-tenant reuse).
+    from src.services.byok import get_byok_key_for
+
+    api_key = get_byok_key_for("anthropic") or Config.ANTHROPIC_API_KEY
+    if not api_key:
         raise ValueError("Anthropic API key not configured")
 
     return get_pooled_client(
         provider="anthropic",
         base_url="https://api.anthropic.com/v1",
-        api_key=Config.ANTHROPIC_API_KEY,
+        api_key=api_key,
     )
 
 

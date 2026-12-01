@@ -264,14 +264,16 @@ async def test_free_models_are_not_refused_for_an_unpaid_balance(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_handler_asks_for_debt_only_with_the_switch_on(monkeypatch):
+async def test_the_handler_always_charges_as_delivered(monkeypatch):
+    # A charge after the response was produced is flagged as such with either
+    # switch state: deduct_credits then never leaves it unbilled.
     h = _handler()
     with (
         patch("src.handlers.chat_handler.deduct_credits") as deduct,
         patch("src.handlers.chat_handler.record_usage"),
     ):
         await h._charge_user(0.5, "m", 1, 1)
-        assert "allow_debt" not in deduct.call_args.kwargs
+        assert deduct.call_args.kwargs["allow_debt"] is True
         _on(monkeypatch)
         await h._charge_user(0.5, "m", 1, 1)
         assert deduct.call_args.kwargs["allow_debt"] is True
@@ -334,13 +336,16 @@ def test_a_shortfall_after_delivery_is_charged_and_recorded_as_debt(monkeypatch)
     assert credit_holds._debt_cache[7][1] is True
 
 
-def test_with_the_switch_off_a_shortfall_is_refused_as_before():
+def test_with_the_switch_off_an_unchargeable_shortfall_is_refused_without_debt():
+    # The RPC keeps refusing (the mock never succeeds): no debt row is
+    # written while the switch is off, the drain is retried once and the
+    # charge is refused (and reported) as before.
     client = _client()
     with patch(CHARGE_WITH_DEBT) as charge:
         with pytest.raises(RuntimeError, match="Insufficient credits"):
             _deduct(client, allow_debt=True)
     charge.assert_not_called()
-    assert [name for name, _ in client.calls] == ["atomic_deduct_credits"]
+    assert [name for name, _ in client.calls] == ["atomic_deduct_credits"] * 3
 
 
 def test_without_allow_debt_a_shortfall_is_refused_even_with_the_switch_on(monkeypatch):

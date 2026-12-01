@@ -197,6 +197,9 @@ async def _deduct_audio_credits(
             # transaction with this request_id already exists, so a retried or
             # duplicated request cannot double-charge (same as chat, PR #2282).
             request_id,
+            # allow_debt: charged after the transcription was produced, so a
+            # short balance is charged (never left unbilled; see deduct_credits).
+            True,
         )
 
         # Fetch fresh balance after deduction for accurate reporting

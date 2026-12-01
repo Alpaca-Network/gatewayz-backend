@@ -113,6 +113,9 @@ _is_reasoning: set[str] = set()
 # provider_model_id (lowercase) → True for free models
 _free_models: set[str] = set()
 
+# provider_model_id (lowercase) → slugs of the providers on which it is free.
+_free_model_providers: dict[str, set[str]] = {}
+
 # Free models read from the DB whose provider is enabled — never the hardcoded
 # fallback. Empty when the DB has none (or could not be read). This is what we
 # may ADVERTISE to anonymous callers: the fallback names OpenRouter ``:free``
@@ -129,6 +132,22 @@ _cache_loaded: bool = False
 _cache_loaded_at: float = 0.0
 _CACHE_TTL: float = 900.0  # 15 minutes
 _refresh_in_progress: bool = False
+
+
+# Families that are never free, whatever a catalog row says: a free flag on
+# one of them is a data error that would serve a paid model at no charge.
+_NEVER_FREE_MARKERS = ("claude", "anthropic")
+
+
+def _never_free(model_id: str) -> bool:
+    lowered = (model_id or "").lower()
+    return any(marker in lowered for marker in _NEVER_FREE_MARKERS)
+
+
+def _row_provider_slug(row: dict) -> str | None:
+    provider = row.get("providers")
+    slug = provider.get("slug") if isinstance(provider, dict) else None
+    return slug.lower() if isinstance(slug, str) and slug else None
 
 
 def _provider_enabled_for_row(row: dict) -> bool:
@@ -165,6 +184,7 @@ def load_model_capabilities_cache(force: bool = False) -> None:
     remains functional.
     """
     global _max_tokens, _has_json_mode, _is_reasoning, _free_models, _servable_free_models
+    global _free_model_providers
     global _latency_tier, _quality_priors, _cache_loaded, _cache_loaded_at
 
     now = time.monotonic()
@@ -190,6 +210,7 @@ def load_model_capabilities_cache(force: bool = False) -> None:
         new_has_json_mode: set[str] = set()
         new_is_reasoning: set[str] = set()
         new_free_models: set[str] = set()
+        new_free_providers: dict[str, set[str]] = {}
         new_latency_tier: dict[str, int] = {}
 
         for row in capability_rows:
@@ -203,8 +224,22 @@ def load_model_capabilities_cache(force: bool = False) -> None:
                 new_has_json_mode.add(model_id)
             if row.get("is_reasoning"):
                 new_is_reasoning.add(model_id)
-            if row.get("is_free") and _provider_enabled_for_row(row):
-                new_free_models.add(model_id)
+            # Free is keyed on the provider's own model id (never the display
+            # name, which can collide with another model's id) and the
+            # provider serving it; Claude / Anthropic ids are never free.
+            free_id = (row.get("provider_model_id") or "").lower()
+            if (
+                row.get("is_free")
+                and free_id
+                and not _never_free(free_id)
+                and _provider_enabled_for_row(row)
+            ):
+                new_free_models.add(free_id)
+                slug = _row_provider_slug(row)
+                if slug:
+                    new_free_providers.setdefault(free_id, set()).add(slug)
+            elif row.get("is_free") and free_id and _never_free(free_id):
+                logger.error("Ignoring is_free on %s: this model family is never free", free_id)
             if row.get("latency_tier") is not None:
                 new_latency_tier[model_id] = int(row["latency_tier"])
 
@@ -227,6 +262,7 @@ def load_model_capabilities_cache(force: bool = False) -> None:
             _has_json_mode = new_has_json_mode
             _is_reasoning = new_is_reasoning
             _free_models = new_free_models if new_free_models else _FREE_MODELS_FALLBACK.copy()
+            _free_model_providers = new_free_providers
             _servable_free_models = new_free_models
             _latency_tier = new_latency_tier
             _quality_priors = new_quality_priors
@@ -372,8 +408,12 @@ def get_servable_free_models() -> set[str]:
     return _servable_free_models.copy()
 
 
-def is_free_model(model_id: str) -> bool:
+def is_free_model(model_id: str, provider: str | None = None) -> bool:
     """Return True if model_id is a known free model (case-insensitive).
+
+    With ``provider``, only when the model is free on THAT provider (a model
+    free on one provider is billed on the others). Claude / Anthropic ids are
+    never free.
 
     Membership in the DB-backed set (or its hardcoded fallback) only — a bare
     ``.endswith(":free")`` used to also match here, which meant any caller could
@@ -382,10 +422,18 @@ def is_free_model(model_id: str) -> bool:
     credit check in chat.py and from the anonymous model allowlist in
     anonymous_rate_limiter.py, so it must only trust models actually known to be free.
     """
+    if not model_id or _never_free(model_id):
+        return False
     _ensure_loaded()
     key = model_id.lower()
     free = _free_models if _free_models else _FREE_MODELS_FALLBACK
-    return key in free
+    if key not in free:
+        return False
+    if provider:
+        providers = _free_model_providers.get(key)
+        if providers is not None and provider.lower() not in providers:
+            return False
+    return True
 
 
 def get_latency_tier(model_id: str, default: int = 3) -> int:

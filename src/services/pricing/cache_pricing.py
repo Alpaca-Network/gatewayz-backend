@@ -147,7 +147,12 @@ def calculate_cost_with_cache(
     Falls back to the plain two-class calculation when no cache tokens are
     present, so existing behaviour is untouched for non-caching requests.
     """
-    from src.services.pricing.pricing import calculate_cost, get_model_pricing
+    from src.services.pricing.pricing import (
+        apply_long_context_tier,
+        calculate_cost,
+        get_model_pricing,
+        high_value_price_below_floor,
+    )
 
     cache_read = max(0, cache_read_tokens or 0)
     cache_write = max(0, cache_write_tokens or 0)
@@ -168,6 +173,9 @@ def calculate_cost_with_cache(
 
     try:
         pricing = get_model_pricing(model_id)
+        if high_value_price_below_floor(model_id, "", pricing):
+            raise ValueError(f"Pricing for model '{model_id}' is below its floor")
+        pricing = apply_long_context_tier(model_id, pricing, prompt_tokens)
         prompt_rate = float(pricing.get("prompt", 0.0))
         completion_rate = float(pricing.get("completion", 0.0))
     except Exception as e:
