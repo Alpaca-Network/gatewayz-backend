@@ -556,8 +556,7 @@ def add_credits(
                 .execute()
             )
         else:
-            # api_keys_new by key_hash first, then the legacy users.api_key
-            # column behind API_KEY_PLAINTEXT_FALLBACK.
+            # api_keys_new by key_hash.
             from src.db.api_key_lookup import resolve_user_id
 
             resolved_id = resolve_user_id(client, api_key) if api_key else None

@@ -258,14 +258,15 @@ def _handle_existing_user(
     )
 
     client = supabase_config.get_supabase_client()
-    api_key_to_return = existing_user.get("api_key")
+    # Keys live only in api_keys_new (users.api_key holds no keys).
+    api_key_to_return = None
 
     try:
         # Fetch API keys with timeout protection
         def fetch_api_keys():
             return (
                 client.table("api_keys_new")
-                .select("id, api_key, encrypted_key, key_version, is_primary, created_at")
+                .select("id, encrypted_key, key_version, is_primary, created_at")
                 .eq("user_id", existing_user["id"])
                 .eq("is_active", True)
                 .order("is_primary", desc=True)
@@ -288,8 +289,8 @@ def _handle_existing_user(
                 all_keys_result.data,
                 key=lambda k: (not k.get("is_primary", False), k.get("created_at", "")),
             )
-            # Plaintext column while it exists, else decrypt encrypted_key.
-            api_key_to_return = plaintext_from_row(sorted_keys[0]) or api_key_to_return
+            # Decrypt encrypted_key; no plaintext is stored.
+            api_key_to_return = plaintext_from_row(sorted_keys[0])
             key_type = "primary" if sorted_keys[0].get("is_primary") else "active"
             logger.info(
                 "Returning %s API key for user %s from %s active keys",
@@ -299,18 +300,18 @@ def _handle_existing_user(
             )
         else:
             logger.warning(
-                "No API keys found in api_keys_new for user %s, using legacy key",
+                "No API keys found in api_keys_new for user %s",
                 existing_user["id"],
             )
     except QueryTimeoutError as key_error:
         logger.error(
-            "Timeout retrieving API keys for user %s: %s, falling back to legacy key",
+            "Timeout retrieving API keys for user %s: %s",
             existing_user["id"],
             key_error,
         )
     except Exception as key_error:
         logger.error(
-            "Error retrieving API keys for user %s: %s, falling back to legacy key",
+            "Error retrieving API keys for user %s: %s",
             existing_user["id"],
             key_error,
         )
@@ -438,23 +439,7 @@ def _handle_existing_user(
                     is_primary=True,
                 )
                 api_key_to_return = primary_key
-
-                # Clear the legacy users.api_key column (it used to receive the
-                # new plaintext key). The key lives in api_keys_new only.
-                try:
-                    client.table("users").update({"api_key": None}).eq(
-                        "id", existing_user["id"]
-                    ).execute()
-                    logger.info(
-                        "Successfully created and set new primary key for user %s",
-                        existing_user["id"],
-                    )
-                except Exception as update_error:
-                    logger.warning(
-                        "Failed to update users.api_key for user %s: %s",
-                        existing_user["id"],
-                        update_error,
-                    )
+                logger.info("Created new primary key for user %s", existing_user["id"])
             except Exception as create_error:
                 logger.error(
                     "Failed to create new API key for user %s: %s",
@@ -1297,11 +1282,11 @@ async def privy_auth(
 
                     env_tag, _downgraded = resolve_key_environment(created_user, env_tag)
 
-                    api_key_value = created_user.get("api_key")
+                    api_key_value = None
                     try:
                         existing_key_result = (
                             client.table("api_keys_new")
-                            .select("id, api_key, encrypted_key, key_version")
+                            .select("id, encrypted_key, key_version")
                             .eq("user_id", created_user["id"])
                             .eq("is_active", True)
                             .order("is_primary", desc=True)
@@ -1310,9 +1295,7 @@ async def privy_auth(
                             .execute()
                         )
                         if existing_key_result.data and len(existing_key_result.data) > 0:
-                            api_key_value = (
-                                plaintext_from_row(existing_key_result.data[0]) or api_key_value
-                            )
+                            api_key_value = plaintext_from_row(existing_key_result.data[0])
                             logger.info(
                                 f"Reusing existing API key for fallback user {created_user['id']}"
                             )

@@ -106,7 +106,8 @@ WHERE subscription_status = 'trial';
 -- =============================================================================
 -- API KEYS
 -- =============================================================================
--- Create API keys for test users
+-- Create API keys for test users. api_key stays NULL: plaintext keys are
+-- not stored (CHECK constraint from 20261201173100_null_plaintext_api_keys.sql).
 
 -- Get user IDs (we need to reference them)
 DO $$
@@ -129,8 +130,8 @@ BEGIN
     IF admin_id IS NOT NULL THEN
         INSERT INTO api_keys_new (user_id, api_key, key_hash, key_name, environment_tag, is_primary, is_active, scope_permissions, requests_used, last4)
         VALUES
-            (admin_id, 'gw_live_admin_key_00000001', 'hash_admin_live_001', 'Admin Live Key', 'live', true, true, '{"read": ["*"], "write": ["*"]}'::jsonb, 1500, '0001'),
-            (admin_id, 'gw_test_admin_key_00000002', 'hash_admin_test_001', 'Admin Test Key', 'test', false, true, '{"read": ["*"], "write": ["*"]}'::jsonb, 500, '0002')
+            (admin_id, NULL, 'hash_admin_live_001', 'Admin Live Key', 'live', true, true, '{"read": ["*"], "write": ["*"]}'::jsonb, 1500, '0001'),
+            (admin_id, NULL, 'hash_admin_test_001', 'Admin Test Key', 'test', false, true, '{"read": ["*"], "write": ["*"]}'::jsonb, 500, '0002')
         ON CONFLICT DO NOTHING;
     END IF;
 
@@ -138,16 +139,16 @@ BEGIN
     IF dev_alice_id IS NOT NULL THEN
         INSERT INTO api_keys_new (user_id, api_key, key_hash, key_name, environment_tag, is_primary, is_active, scope_permissions, requests_used, last4)
         VALUES
-            (dev_alice_id, 'gw_live_alice_key_00000001', 'hash_alice_live_001', 'Alice Production', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 3200, '0001'),
-            (dev_alice_id, 'gw_test_alice_key_00000002', 'hash_alice_test_001', 'Alice Development', 'test', false, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 850, '0002'),
-            (dev_alice_id, 'gw_stg_alice_key_00000003', 'hash_alice_stg_001', 'Alice Staging', 'staging', false, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 120, '0003')
+            (dev_alice_id, NULL, 'hash_alice_live_001', 'Alice Production', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 3200, '0001'),
+            (dev_alice_id, NULL, 'hash_alice_test_001', 'Alice Development', 'test', false, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 850, '0002'),
+            (dev_alice_id, NULL, 'hash_alice_stg_001', 'Alice Staging', 'staging', false, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 120, '0003')
         ON CONFLICT DO NOTHING;
     END IF;
 
     IF dev_bob_id IS NOT NULL THEN
         INSERT INTO api_keys_new (user_id, api_key, key_hash, key_name, environment_tag, is_primary, is_active, scope_permissions, requests_used, last4)
         VALUES
-            (dev_bob_id, 'gw_live_bob_key_000000001', 'hash_bob_live_001', 'Bob Main Key', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 1800, '0001')
+            (dev_bob_id, NULL, 'hash_bob_live_001', 'Bob Main Key', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 1800, '0001')
         ON CONFLICT DO NOTHING;
     END IF;
 
@@ -155,14 +156,14 @@ BEGIN
     IF user_charlie_id IS NOT NULL THEN
         INSERT INTO api_keys_new (user_id, api_key, key_hash, key_name, environment_tag, is_primary, is_active, scope_permissions, requests_used, last4)
         VALUES
-            (user_charlie_id, 'gw_live_charlie_key_0001', 'hash_charlie_001', 'My API Key', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 450, '0001')
+            (user_charlie_id, NULL, 'hash_charlie_001', 'My API Key', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 450, '0001')
         ON CONFLICT DO NOTHING;
     END IF;
 
     IF user_diana_id IS NOT NULL THEN
         INSERT INTO api_keys_new (user_id, api_key, key_hash, key_name, environment_tag, is_primary, is_active, scope_permissions, requests_used, last4)
         VALUES
-            (user_diana_id, 'gw_live_diana_key_00001', 'hash_diana_001', 'Primary Key', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 220, '0001')
+            (user_diana_id, NULL, 'hash_diana_001', 'Primary Key', 'live', true, true, '{"read": ["*"], "write": ["chat"]}'::jsonb, 220, '0001')
         ON CONFLICT DO NOTHING;
     END IF;
 
@@ -170,7 +171,7 @@ BEGIN
     IF trial_frank_id IS NOT NULL THEN
         INSERT INTO api_keys_new (user_id, api_key, key_hash, key_name, environment_tag, is_primary, is_active, scope_permissions, requests_used, last4)
         VALUES
-            (trial_frank_id, 'gw_test_frank_key_00001', 'hash_frank_001', 'Trial Key', 'test', true, true, '{"read": ["chat"], "write": ["chat"]}'::jsonb, 50, '0001')
+            (trial_frank_id, NULL, 'hash_frank_001', 'Trial Key', 'test', true, true, '{"read": ["chat"], "write": ["chat"]}'::jsonb, 50, '0001')
         ON CONFLICT DO NOTHING;
     END IF;
 END $$;
@@ -401,9 +402,8 @@ BEGIN
     RAISE NOTICE '';
     RAISE NOTICE 'Sample Credentials:';
     RAISE NOTICE '  Admin: admin@test.example.com';
-    RAISE NOTICE '  API Key: gw_live_admin_key_00000001';
     RAISE NOTICE '';
     RAISE NOTICE '  Developer: alice@test.example.com';
-    RAISE NOTICE '  API Key: gw_live_alice_key_00000001';
+    RAISE NOTICE '  (Seed keys have placeholder hashes; create a real key via the API.)';
     RAISE NOTICE '============================================';
 END $$;

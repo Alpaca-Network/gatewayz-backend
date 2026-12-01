@@ -118,5 +118,4 @@ Write-Host "    Run: .\run_migration.ps1 -VerifyOnly" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  • If count = 0: Migration not run yet" -ForegroundColor Yellow
 Write-Host "    Run: supabase db push" -ForegroundColor Cyan
-Write-Host "    Then: python scripts/utilities/verify_api_key_migration.py" -ForegroundColor Cyan
 Write-Host ""

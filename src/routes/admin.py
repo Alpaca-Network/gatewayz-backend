@@ -52,43 +52,45 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Admin search by API key. New keys are stored as key_hash + ciphertext + last4
-# with no plaintext, so the old ilike on api_keys_new.api_key cannot find them.
-# A 4-character query also matches last4; a full key also matches key_hash.
-# The plaintext ilike stays as a fallback for legacy rows.
+# Admin search by API key. Keys are stored as key_hash + ciphertext + last4 and
+# never in plaintext, so a key can only be found by its last 4 characters
+# (last4) or as a full key (key_hash). Any other query matches no key.
 _FULL_API_KEY_RE = re.compile(r"^gw_(?:live|test|staging|dev)_[A-Za-z0-9_-]{20,}$")
 # Characters that are safe inside a PostgREST or=() filter without quoting.
 _KEY_SEARCH_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def _api_key_search_filter(api_key: str) -> str | None:
-    """PostgREST ``or`` filter on api_keys_new for an admin key search.
+def _api_key_search_filter(api_key: str) -> tuple[str, str] | None:
+    """``(column, value)`` on api_keys_new for an admin key search.
 
-    Returns None when only the legacy plaintext ilike applies (any query that
-    is neither 4 characters nor a full key, or that has unsafe characters).
+    Returns None when the query can match no key: neither 4 characters nor a
+    full key, unsafe characters, or KEY_HASH_SALT missing for a full key.
     """
     query = (api_key or "").strip()
     if not _KEY_SEARCH_SAFE_RE.match(query):
         return None
-    legacy = f"api_key.ilike.*{query}*"
     if len(query) == 4:
-        return f"last4.eq.{query},{legacy}"
+        return ("last4", query)
     if _FULL_API_KEY_RE.match(query):
         try:
-            key_hash = key_hash_for(query)
+            return ("key_hash", key_hash_for(query))
         except RuntimeError:
-            logger.error("KEY_HASH_SALT is not configured; admin key search uses plaintext only")
+            logger.error("KEY_HASH_SALT is not configured; admin key search cannot match keys")
             return None
-        return f"key_hash.eq.{key_hash},{legacy}"
     return None
 
 
 def _apply_api_key_filter(query, api_key: str):
-    """Filter a users query joined with ``api_keys_new!inner`` by an API key search."""
-    or_filter = _api_key_search_filter(api_key)
-    if or_filter is None:
-        return query.ilike("api_keys_new.api_key", f"%{api_key}%")
-    return query.or_(or_filter, reference_table="api_keys_new")
+    """Filter a users query joined with ``api_keys_new!inner`` by an API key search.
+
+    A query that can match no key filters on an impossible id, so the search
+    returns no users instead of every user.
+    """
+    key_filter = _api_key_search_filter(api_key)
+    if key_filter is None:
+        return query.eq("api_keys_new.id", -1)
+    column, value = key_filter
+    return query.eq(f"api_keys_new.{column}", value)
 
 
 def _with_synthesized_credits(user: dict) -> dict:
@@ -253,7 +255,9 @@ async def admin_get_all_balances(admin_user: dict = Depends(require_admin)):
         for user in users:
             user_balances.append(
                 {
-                    "api_key": user["api_key"],
+                    "user_id": user["id"],
+                    # users.api_key holds no keys; kept for response shape.
+                    "api_key": None,
                     "credits": float(user.get("subscription_allowance", 0) or 0)
                     + float(user.get("purchased_credits", 0) or 0),
                     "created_at": user.get("created_at"),
@@ -733,9 +737,7 @@ async def get_users_stats(
 
         # Build base count query
         if api_key:
-            count_query = client.table("users").select(
-                "id, api_keys_new!inner(api_key)", count="exact"
-            )
+            count_query = client.table("users").select("id, api_keys_new!inner(id)", count="exact")
         else:
             count_query = client.table("users").select("id", count="exact")
 
@@ -761,7 +763,7 @@ async def get_users_stats(
         if api_key:
             role_query = (
                 client.table("users")
-                .select("role, api_keys_new!inner(api_key)", count="exact")
+                .select("role, api_keys_new!inner(id)", count="exact")
                 .limit(100000)
             )
         else:
@@ -789,7 +791,7 @@ async def get_users_stats(
         if api_key:
             status_query = (
                 client.table("users")
-                .select("is_active, api_keys_new!inner(api_key)", count="exact")
+                .select("is_active, api_keys_new!inner(id)", count="exact")
                 .limit(100000)
             )
         else:
@@ -818,7 +820,7 @@ async def get_users_stats(
             credits_query = (
                 client.table("users")
                 .select(
-                    "subscription_allowance, purchased_credits, api_keys_new!inner(api_key)",
+                    "subscription_allowance, purchased_credits, api_keys_new!inner(id)",
                     count="exact",
                 )
                 .limit(100000)
@@ -856,7 +858,7 @@ async def get_users_stats(
         if api_key:
             subscription_query = (
                 client.table("users")
-                .select("subscription_status, api_keys_new!inner(api_key)", count="exact")
+                .select("subscription_status, api_keys_new!inner(id)", count="exact")
                 .limit(100000)
             )
         else:
@@ -935,8 +937,8 @@ async def get_all_users_info(
 
     **Search Parameters**:
     - `email`: Case-insensitive partial match (e.g., "john" matches "john@example.com")
-    - `api_key`: last 4 characters (matches `last4`), a full key (matched by hash), or a
-      case-insensitive partial match on legacy plaintext keys (e.g., "gw_live")
+    - `api_key`: last 4 characters (matches `last4`) or a full key (matched by hash);
+      any other value matches no user
     - `is_active`: Filter by active status (true = active only, false = inactive only, null = all)
 
     **Pagination**:
@@ -1014,9 +1016,7 @@ async def get_all_users_info(
         # Standard query method (for complex filters or RPC fallback)
         # Build count query first (without pagination, just filters)
         if api_key:
-            count_query = client.table("users").select(
-                "id, api_keys_new!inner(api_key)", count="exact"
-            )
+            count_query = client.table("users").select("id, api_keys_new!inner(id)", count="exact")
         else:
             count_query = client.table("users").select("id", count="exact")
 
@@ -1050,7 +1050,7 @@ async def get_all_users_info(
                 "id, username, email, subscription_allowance, purchased_credits, "
                 "is_active, role, registration_date, "
                 "auth_method, subscription_status, trial_expires_at, created_at, updated_at, "
-                "api_keys_new!inner(api_key)"
+                "api_keys_new!inner(id)"
             )
         else:
             # Query without JOIN for better performance when not searching by API key
@@ -1323,9 +1323,8 @@ async def get_user_by_api_key(
 
         client = get_db()
 
-        # Indexed lookup by key_hash (api_keys_new), then the legacy
-        # users.api_key column only behind API_KEY_PLAINTEXT_FALLBACK. This
-        # replaces the search_user_by_api_key RPC, which matched plaintext.
+        # Indexed lookup by key_hash (api_keys_new). This replaces the
+        # search_user_by_api_key RPC (dropped), which matched plaintext.
         from src.db.api_key_lookup import find_user_row
         from src.utils.api_key_lookup import mask_api_key_for_logging
 

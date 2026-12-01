@@ -50,7 +50,7 @@ router = APIRouter()
 CODE_TTL_SECONDS = 60
 _CODE_BYTES = 32  # token_urlsafe(32) -> 43 characters
 _REDIS_PREFIX = "session_transfer:"
-_KEY_COLUMNS = "id, user_id, api_key, encrypted_key, key_version, is_primary, created_at"
+_KEY_COLUMNS = "id, user_id, encrypted_key, key_version, is_primary, created_at"
 
 # One message for unknown, expired and already-used codes, so a caller
 # cannot tell them apart.

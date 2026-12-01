@@ -1,7 +1,8 @@
-"""Stage 2 of removing plaintext API keys: hash lookups, no plaintext writes.
+"""Plaintext API keys are gone: hash-only lookups, no plaintext reads or writes.
 
-Covers src/db/api_key_lookup.py and the call sites that must no longer
-store or log the plaintext key (create_api_key, rate_limit_usage).
+Covers src/db/api_key_lookup.py and the call sites that must never store,
+query or log the plaintext key (create_api_key, rate_limit_usage, alerts).
+Stage 3 removed the API_KEY_PLAINTEXT_FALLBACK path entirely.
 """
 
 import logging
@@ -37,6 +38,9 @@ class _Query:
         return self
 
     def limit(self, *_a):
+        return self
+
+    def order(self, *_a, **_k):
         return self
 
     def update(self, payload):
@@ -92,7 +96,8 @@ class _Client:
 @pytest.fixture(autouse=True)
 def _salt(monkeypatch):
     monkeypatch.setenv("KEY_HASH_SALT", SALT)
-    monkeypatch.delenv(api_key_lookup.FALLBACK_ENV_VAR, raising=False)
+    # A leftover env var from stage 2 must not bring the fallback back.
+    monkeypatch.setenv("API_KEY_PLAINTEXT_FALLBACK", "true")
 
 
 def _no_key_in_logs(caplog):
@@ -111,28 +116,29 @@ class TestFindKeyRow:
         assert "api_key_plaintext_fallback" not in caplog.text
         _no_key_in_logs(caplog)
 
-    def test_fallback_hit_when_flag_on_logs_row_id_only(self, caplog):
-        client = _Client({("api_keys_new", "api_key"): [{"id": 42, "user_id": 7}]})
-        with caplog.at_level(logging.WARNING):
-            row = api_key_lookup.find_key_row(client, KEY)
-        assert row["id"] == 42
-        assert client.filter_columns("api_keys_new") == ["key_hash", "api_key"]
-        assert "api_key_plaintext_fallback" in caplog.text
-        assert "42" in caplog.text
-        _no_key_in_logs(caplog)
-
-    def test_no_fallback_when_flag_off(self, monkeypatch, caplog):
-        monkeypatch.setenv(api_key_lookup.FALLBACK_ENV_VAR, "false")
+    def test_hash_miss_never_falls_back_to_plaintext(self, caplog):
         client = _Client({("api_keys_new", "api_key"): [{"id": 42}]})
         with caplog.at_level(logging.DEBUG):
             assert api_key_lookup.find_key_row(client, KEY) is None
         assert client.filter_columns("api_keys_new") == ["key_hash"]
+        assert len(client.calls) == 1
         _no_key_in_logs(caplog)
 
-    def test_extra_filters_apply_to_both_lookups(self):
+    def test_missing_salt_queries_nothing(self, monkeypatch):
+        monkeypatch.delenv("KEY_HASH_SALT", raising=False)
+        client = _Client({("api_keys_new", "api_key"): [{"id": 42}]})
+        assert api_key_lookup.find_key_row(client, KEY) is None
+        assert client.calls == []
+
+    def test_extra_filters_apply(self):
         client = _Client()
         api_key_lookup.find_key_row(client, KEY, filters={"user_id": 5})
+        assert client.calls
         assert all(("user_id", 5) in q.filters for q in client.calls)
+
+    def test_no_fallback_api_left(self):
+        for name in ("plaintext_fallback_enabled", "find_legacy_user_row", "FALLBACK_ENV_VAR"):
+            assert not hasattr(api_key_lookup, name)
 
 
 class TestUserLookup:
@@ -146,29 +152,31 @@ class TestUserLookup:
         assert api_key_lookup.find_user_row(client, KEY)["id"] == 7
         assert "api_key" not in client.filter_columns("users")
 
-    def test_legacy_users_column_only_behind_flag(self, monkeypatch, caplog):
-        client = _Client({("users", "api_key"): [{"id": 8}]})
-        with caplog.at_level(logging.WARNING):
-            assert api_key_lookup.resolve_user_id(client, KEY) == 8
-        assert "table=users" in caplog.text
-        _no_key_in_logs(caplog)
-
-        monkeypatch.setenv(api_key_lookup.FALLBACK_ENV_VAR, "0")
+    def test_never_reads_the_legacy_users_column(self):
         client = _Client({("users", "api_key"): [{"id": 8}]})
         assert api_key_lookup.resolve_user_id(client, KEY) is None
+        assert api_key_lookup.resolve_key_owner(client, KEY) == (None, None)
+        assert api_key_lookup.find_user_row(client, KEY) is None
         assert "api_key" not in client.filter_columns("users")
+        assert "api_key" not in client.filter_columns("api_keys_new")
 
 
 class TestRowHelpers:
-    def test_plaintext_from_row_decrypts_when_column_is_null(self, monkeypatch):
+    def test_plaintext_from_row_only_decrypts(self, monkeypatch):
         monkeypatch.setattr(api_key_lookup, "decrypt_api_key", lambda token, ver: f"dec:{token}")
         assert api_key_lookup.plaintext_from_row({"api_key": None, "encrypted_key": "t"}) == "dec:t"
-        assert api_key_lookup.plaintext_from_row({"api_key": KEY}) == KEY
+        # A plaintext column value is ignored: only encrypted_key is a source.
+        assert api_key_lookup.plaintext_from_row({"api_key": KEY}) is None
         assert api_key_lookup.plaintext_from_row({"api_key": None}) is None
 
     def test_key_label_is_not_secret(self):
         assert api_key_lookup.key_label({"id": 3, "last4": "abcd"}) == "...abcd"
-        assert api_key_lookup.key_label({"id": 3, "api_key": KEY}) == "...0001"
+        assert api_key_lookup.key_label({"id": 3, "api_key": KEY}) == "key#3"
+
+    def test_masked_key_uses_last4_only(self):
+        row = {"id": 3, "api_key": KEY, "last4": "zzzz", "environment_tag": "test"}
+        assert api_key_lookup.masked_key_from_row(row) == "gw_test_...zzzz"
+        assert api_key_lookup.masked_key_from_row({"id": 3, "api_key": KEY}) == "key#3"
 
     def test_storage_fields_never_include_plaintext(self, monkeypatch):
         monkeypatch.setattr(api_key_lookup, "encrypt_api_key", lambda k: ("ciphertext", 2))
@@ -232,9 +240,6 @@ class TestRateLimitUsageByHash:
         client = _Client({("api_keys_new", "key_hash"): [{"id": 1}]})
         monkeypatch.setattr(rate_limits, "get_supabase_client", lambda: client)
         monkeypatch.setattr(rate_limits, "get_user", lambda _k: {"id": 7})
-        # Flag off: with it on, the read path may still try the old plaintext
-        # rows of the current window (that is the transition fallback).
-        monkeypatch.setenv(api_key_lookup.FALLBACK_ENV_VAR, "false")
         with caplog.at_level(logging.DEBUG):
             rate_limits.update_rate_limit_usage(KEY, tokens_used=10)
 
@@ -262,9 +267,19 @@ class TestRateLimitUsageByHash:
                 "tokens_per_day": 10,
             },
         )
-        monkeypatch.setenv(api_key_lookup.FALLBACK_ENV_VAR, "false")
         assert rate_limits.check_rate_limit(KEY)["allowed"] is True
         usage_queries = [q for q in client.calls if q.table == "rate_limit_usage"]
         assert usage_queries
         assert usage_queries[0].filters == [("key_hash", sha256_key_hash(KEY))]
         assert "api_key" not in client.filter_columns("rate_limit_usage")
+
+
+class TestRateLimitAlertsByHash:
+    def test_filters_on_hash_placeholder_only(self, monkeypatch):
+        client = _Client()
+        monkeypatch.setattr(rate_limits, "get_supabase_client", lambda: client)
+        rate_limits.get_rate_limit_alerts(api_key=KEY)
+        alert_queries = [q for q in client.calls if q.table == "rate_limit_alerts"]
+        filters = [f for q in alert_queries for f in q.filters if f[0] == "api_key"]
+        assert filters == [("api_key", "hash:" + sha256_key_hash(KEY)[:12])]
+        assert KEY not in client.all_values()

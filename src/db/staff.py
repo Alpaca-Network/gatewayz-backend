@@ -216,17 +216,13 @@ def accept_invite(raw_token: str, user_id: int, user_email: str) -> dict[str, An
 
 
 def revoke_user_keys(user_id: int) -> int:
-    """Deactivate every api_keys_new row for a user, AND clear their legacy
-    users.api_key column (e.g. on staff removal).
+    """Deactivate every api_keys_new row for a user (e.g. on staff removal).
 
-    The legacy column is a second, independent way to authenticate
-    (_get_user_uncached's fallback path) -- deactivating only api_keys_new
-    left it live, which is exactly how a leaked key had to be killed by
-    hand rather than through this endpoint. Returns the number of
-    api_keys_new rows deactivated (the legacy column, if present, is
-    counted separately and always cleared regardless).
+    api_keys_new is the only way to authenticate with a key: the legacy
+    users.api_key column holds no keys (20261201173100_null_plaintext_api_keys.sql)
+    and nothing reads it. Returns the number of api_keys_new rows deactivated.
     """
-    from src.db.users import invalidate_user_cache, invalidate_user_cache_by_id
+    from src.db.users import invalidate_user_cache_by_id
 
     try:
         client = get_supabase_client()
@@ -244,18 +240,9 @@ def revoke_user_keys(user_id: int) -> int:
                 {"is_active": False, "updated_at": datetime.now(UTC).isoformat()}
             ).eq("user_id", user_id).eq("is_active", True).execute()
 
-            # The cache is keyed by the presented key, which is no longer
-            # stored in plaintext: drop every cached entry for this user.
+            # The cache is keyed by the presented key, which is not stored:
+            # drop every cached entry for this user.
             invalidate_user_cache_by_id(user_id)
-
-        # Clear the legacy key too, whether or not it happens to equal one
-        # of the api_keys_new rows above -- users.api_key is a separate
-        # authentication path (_get_user_uncached's legacy fallback).
-        user_result = client.table("users").select("api_key").eq("id", user_id).execute()
-        legacy_key = (user_result.data or [{}])[0].get("api_key") if user_result.data else None
-        if legacy_key:
-            client.table("users").update({"api_key": None}).eq("id", user_id).execute()
-            invalidate_user_cache(legacy_key)
 
         return len(keys)
     except Exception as e:

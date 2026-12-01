@@ -227,12 +227,10 @@ class TestAcceptInvite:
         assert updated is None
 
 
-def _revoke_client(active_keys, legacy_key):
-    """A per-table mock: api_keys_new.select -> active_keys rows,
-    users.select -> {"api_key": legacy_key}. The per-table mocks are cached
-    by name (a MagicMock with side_effect otherwise builds a fresh,
-    unrelated mock on every call, so `.table("users")` in the select vs.
-    the later update call would return two different mocks)."""
+def _revoke_client(active_keys):
+    """A per-table mock: api_keys_new.select -> active_keys rows. The
+    per-table mocks are cached by name (a MagicMock with side_effect
+    otherwise builds a fresh, unrelated mock on every call)."""
     client = MagicMock()
     tables: dict[str, MagicMock] = {}
 
@@ -242,10 +240,6 @@ def _revoke_client(active_keys, legacy_key):
             if name == "api_keys_new":
                 m.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = (
                     active_keys
-                )
-            elif name == "users":
-                m.select.return_value.eq.return_value.execute.return_value.data = (
-                    [{"api_key": legacy_key}] if legacy_key is not None else [{"api_key": None}]
                 )
             tables[name] = m
         return tables[name]
@@ -257,65 +251,52 @@ def _revoke_client(active_keys, legacy_key):
 
 class TestRevokeUserKeys:
     def test_deactivates_active_keys_and_invalidates_cache(self):
-        client = _revoke_client(
-            active_keys=[{"api_key": "gw_live_a"}, {"api_key": "gw_live_b"}], legacy_key=None
-        )
+        client = _revoke_client(active_keys=[{"id": 1}, {"id": 2}])
 
         with (
             patch("src.db.staff.get_supabase_client", return_value=client),
-            patch("src.db.users.invalidate_user_cache") as mock_invalidate,
+            patch("src.db.users.invalidate_user_cache_by_id") as mock_invalidate,
         ):
             count = revoke_user_keys(5)
 
         assert count == 2
-        assert mock_invalidate.call_count == 2
+        client._tables["api_keys_new"].update.assert_called_once()
+        mock_invalidate.assert_called_once_with(5)
 
     def test_returns_zero_when_no_active_keys(self):
-        client = _revoke_client(active_keys=[], legacy_key=None)
+        client = _revoke_client(active_keys=[])
 
         with patch("src.db.staff.get_supabase_client", return_value=client):
             assert revoke_user_keys(5) == 0
 
-    def test_clears_legacy_users_api_key_column(self):
-        """The legacy users.api_key column is a second, independent
-        authentication path -- it must be cleared too, not just
-        api_keys_new rows."""
-        client = _revoke_client(active_keys=[], legacy_key="gw_legacy_key")
+    def test_never_reads_or_writes_the_legacy_users_column(self):
+        """users.api_key holds no keys any more (CHECK constraint keeps it
+        NULL), so revocation only touches api_keys_new."""
+        client = _revoke_client(active_keys=[{"id": 1}])
 
         with (
             patch("src.db.staff.get_supabase_client", return_value=client),
-            patch("src.db.users.invalidate_user_cache") as mock_invalidate,
+            patch("src.db.users.invalidate_user_cache_by_id"),
         ):
             revoke_user_keys(5)
 
-        client._tables["users"].update.assert_any_call({"api_key": None})
-        mock_invalidate.assert_any_call("gw_legacy_key")
+        assert "users" not in client._tables
 
-    def test_legacy_key_no_longer_resolves_after_revoke(self):
-        """End-to-end: after revoke_user_keys clears users.api_key,
-        _get_user_uncached's legacy fallback must no longer find the user
-        for that key (mocks both tables, as it would see post-revoke)."""
+    def test_key_missing_from_api_keys_new_does_not_resolve(self):
+        """_get_user_uncached has no users.api_key fallback: a key that is not
+        in api_keys_new (by hash) resolves to no user, whatever users holds."""
         from src.db.users import _get_user_uncached
 
-        # Pre-revoke: legacy key resolves.
-        pre_revoke_client = _revoke_client(active_keys=[], legacy_key="gw_legacy_key")
-        with patch("src.db.staff.get_supabase_client", return_value=pre_revoke_client):
-            revoke_user_keys(5)
-
-        # Post-revoke: api_keys_new has no row for this key, and
-        # users.api_key is NULL -- _get_user_uncached's legacy fallback
-        # must return None.
-        post_revoke_client = MagicMock()
+        client = MagicMock()
 
         def table(name):
             m = MagicMock()
-            if name == "api_keys_new":
-                m.select.return_value.eq.return_value.execute.return_value.data = []
-            elif name == "users":
-                m.select.return_value.eq.return_value.execute.return_value.data = []
+            m.select.return_value.eq.return_value.execute.return_value.data = (
+                [] if name == "api_keys_new" else [{"id": 5, "api_key": "gw_legacy_key"}]
+            )
             return m
 
-        post_revoke_client.table.side_effect = table
+        client.table.side_effect = table
 
-        with patch("src.db.users.get_supabase_client", return_value=post_revoke_client):
+        with patch("src.db.users.get_supabase_client", return_value=client):
             assert _get_user_uncached("gw_legacy_key") is None

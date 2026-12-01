@@ -25,7 +25,12 @@ import src.config.supabase_config as supabase_config
 import src.db.users as users_module
 from src.config.config import Config
 from src.config.redis_config import get_redis_client
-from src.db.api_keys import create_api_key, get_user_api_keys, update_api_key
+from src.db.api_keys import (
+    create_api_key,
+    get_api_key_secret_by_id,
+    get_user_api_keys,
+    update_api_key,
+)
 from src.db.user_wallets import (
     count_evm_wallets,
     count_wallets,
@@ -221,8 +226,15 @@ def _maybe_replace_expired_primary_key(user: dict[str, Any]) -> None:
     if primary is None or not _key_is_expired(primary.get("expiration_date")):
         return
 
+    # get_user_api_keys returns only a masked key; update_api_key needs the
+    # key itself, decrypted from encrypted_key (no plaintext is stored).
+    secret = get_api_key_secret_by_id(primary["id"], user_id)
+    if not secret:
+        logger.warning("Could not load expired wallet key %s for user %s", primary["id"], user_id)
+        return
+
     try:
-        update_api_key(primary["api_key"], user_id, {"is_active": False})
+        update_api_key(secret, user_id, {"is_active": False})
     except Exception as e:
         logger.warning("Failed to deactivate expired wallet key for user %s: %s", user_id, e)
         return

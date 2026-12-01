@@ -30,9 +30,10 @@ _PROFILE = {
 _KEY_ROW = {
     "id": 7,
     "user_id": 42,
-    "api_key": _API_KEY,
-    "encrypted_key": None,
-    "key_version": None,
+    # No plaintext column: the key comes back by decrypting encrypted_key.
+    "api_key": None,
+    "encrypted_key": "ciphertext",
+    "key_version": 1,
     "is_primary": True,
     "created_at": "2026-01-01",
 }
@@ -81,6 +82,10 @@ def key_lookup():
     with (
         patch.object(st, "_load_key_row", return_value=dict(_KEY_ROW)) as load,
         patch.object(st, "get_user_by_id", return_value=dict(_PROFILE)),
+        patch(
+            "src.db.api_key_lookup.decrypt_api_key",
+            side_effect=lambda token, ver: _API_KEY if token == "ciphertext" else None,
+        ),
     ):
         yield load
 

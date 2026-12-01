@@ -287,6 +287,11 @@ class TestAnthropicEnvelope:
 class TestLedgerStamp:
     """deduct_credits puts the charging key's id on the ledger row."""
 
+    @pytest.fixture(autouse=True)
+    def _salt(self, monkeypatch):
+        # Keys are found by key_hash only, which needs the salt.
+        monkeypatch.setenv("KEY_HASH_SALT", "test-salt-0123456789abcdef")
+
     def _client(self, key_row):
         client = MagicMock()
 
@@ -354,8 +359,6 @@ class TestLedgerStamp:
         with patch.object(api_key_lookup, "find_key_row", return_value={"id": 3, "user_id": 8}):
             assert api_key_lookup.resolve_key_owner(object(), "k") == (8, 3)
             assert api_key_lookup.resolve_user_id(object(), "k") == 8
-        with (
-            patch.object(api_key_lookup, "find_key_row", return_value=None),
-            patch.object(api_key_lookup, "find_legacy_user_row", return_value={"id": 9}),
-        ):
-            assert api_key_lookup.resolve_key_owner(object(), "k") == (9, None)
+        # No plaintext fallback: a key missing from api_keys_new has no owner.
+        with patch.object(api_key_lookup, "find_key_row", return_value=None):
+            assert api_key_lookup.resolve_key_owner(object(), "k") == (None, None)

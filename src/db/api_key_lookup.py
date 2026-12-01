@@ -1,24 +1,20 @@
-"""Central API-key lookup by ``key_hash`` (stage 2 of removing plaintext keys).
+"""Central API-key lookup by ``key_hash``.
 
 Every place that needs to find a row for an API key the caller presented goes
-through this module instead of filtering on the plaintext ``api_key`` column.
+through this module. The database holds no plaintext keys (migration
+20261201173100_null_plaintext_api_keys.sql NULLs them and adds CHECK
+constraints that keep them NULL), so nothing here reads or filters on the
+``api_key`` columns of ``api_keys_new`` or ``users``.
 
 - ``api_keys_new`` rows are found by ``key_hash`` (``sha256_key_hash``).
 - ``rate_limit_usage`` rows are written and read by ``key_hash``; the old
-  ``api_key`` column only gets a non-secret placeholder.
-- New keys are stored as hash + Fernet ciphertext + last4, never plaintext.
-
-Temporary fallback: while ``API_KEY_PLAINTEXT_FALLBACK`` is on (default
-"true" for this stage), a lookup that misses by hash is retried against the
-plaintext column. Each fallback hit logs a WARNING with row ids only -- never
-the key -- so ops can watch it drop to zero before stage 3 nulls the
-plaintext columns (supabase/staged-migrations/*_null_plaintext_api_keys.sql).
+  ``api_key`` column only gets a non-secret ``hash:`` placeholder.
+- Keys are stored as hash + Fernet ciphertext + last4, never plaintext.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable
 from typing import Any
 
@@ -30,13 +26,11 @@ API_KEYS_TABLE = "api_keys_new"
 USERS_TABLE = "users"
 RATE_LIMIT_USAGE_TABLE = "rate_limit_usage"
 
-FALLBACK_ENV_VAR = "API_KEY_PLAINTEXT_FALLBACK"
 # Prefix for the non-secret value written into legacy NOT NULL / UNIQUE
 # ``api_key`` columns that now carry a hash reference instead of the key.
 HASH_REF_PREFIX = "hash:"
 _HASH_REF_LEN = 12
 
-_FALSE_VALUES = {"0", "false", "no", "off"}
 _salt_error_logged = False
 
 
@@ -45,11 +39,6 @@ class _EmptyResult:
 
     data: list[dict[str, Any]] = []
     count = 0
-
-
-def plaintext_fallback_enabled() -> bool:
-    """True while lookups may still fall back to the plaintext column."""
-    return os.getenv(FALLBACK_ENV_VAR, "true").strip().lower() not in _FALSE_VALUES
 
 
 def key_hash_for(api_key: str) -> str:
@@ -73,25 +62,6 @@ def _try_key_hash(api_key: str) -> str | None:
         return None
 
 
-def _row_ids(rows: Any) -> list[Any]:
-    if not isinstance(rows, list):
-        return []
-    return [row.get("id") for row in rows[:5] if isinstance(row, dict)]
-
-
-def log_plaintext_fallback(table: str, rows: Any, operation: str = "select") -> None:
-    """WARNING for ops: a lookup only matched via the plaintext column.
-
-    Logs table, operation and row ids. Never the key.
-    """
-    logger.warning(
-        "api_key_plaintext_fallback table=%s op=%s row_ids=%s",
-        table,
-        operation,
-        _row_ids(rows),
-    )
-
-
 def query_by_key(
     api_key: str,
     build: Callable[[str, str], Any],
@@ -99,30 +69,18 @@ def query_by_key(
     table: str = API_KEYS_TABLE,
     operation: str = "select",
 ) -> Any:
-    """Run ``build(column, value).execute()`` by key_hash, then plaintext if allowed.
+    """Run ``build("key_hash", <hash>).execute()`` for this key.
 
-    ``build`` receives ``("key_hash", <hash>)`` first. Only if that returns no
-    rows (or the hash cannot be computed) and the fallback flag is on is it
-    called again with ``("api_key", <plaintext>)``.
+    Returns an empty result when the key is empty or the hash cannot be
+    computed (KEY_HASH_SALT missing). ``table`` and ``operation`` are kept for
+    callers' readability; there is no plaintext fallback any more.
     """
     if not api_key:
         return _EmptyResult()
-
-    result = None
     key_hash = _try_key_hash(api_key)
-    if key_hash is not None:
-        result = build("key_hash", key_hash).execute()
-        if getattr(result, "data", None):
-            return result
-
-    if not plaintext_fallback_enabled():
-        return result if result is not None else _EmptyResult()
-
-    fallback = build("api_key", api_key).execute()
-    if getattr(fallback, "data", None):
-        log_plaintext_fallback(table, fallback.data, operation)
-        return fallback
-    return result if result is not None else fallback
+    if key_hash is None:
+        return _EmptyResult()
+    return build("key_hash", key_hash).execute()
 
 
 def _with_id(columns: str) -> str:
@@ -160,28 +118,8 @@ def find_key_row(
     return rows[0] if rows else None
 
 
-def find_legacy_user_row(client, api_key: str, columns: str = "*") -> dict[str, Any] | None:
-    """Look a user up by the legacy ``users.api_key`` column -- fallback only.
-
-    Returns None when the fallback flag is off. Callers try
-    ``api_keys_new`` (by hash) first.
-    """
-    if not api_key or not plaintext_fallback_enabled():
-        return None
-    result = client.table(USERS_TABLE).select(_with_id(columns)).eq("api_key", api_key).execute()
-    rows = getattr(result, "data", None) or []
-    if not rows:
-        return None
-    log_plaintext_fallback(USERS_TABLE, rows)
-    return rows[0]
-
-
 def find_user_row(client, api_key: str, columns: str = "*") -> dict[str, Any] | None:
-    """The ``users`` row that owns this key.
-
-    Resolves through ``api_keys_new`` by hash first, then the legacy
-    ``users.api_key`` column behind the fallback flag.
-    """
+    """The ``users`` row that owns this key, resolved through ``api_keys_new`` by hash."""
     key_row = find_key_row(client, api_key, "id, user_id")
     if key_row and key_row.get("user_id") is not None:
         result = (
@@ -193,37 +131,30 @@ def find_user_row(client, api_key: str, columns: str = "*") -> dict[str, Any] | 
         rows = getattr(result, "data", None) or []
         if rows:
             return rows[0]
-    return find_legacy_user_row(client, api_key, columns)
+    return None
 
 
 def resolve_key_owner(client, api_key: str) -> tuple[int | None, int | None]:
-    """``(user_id, api_keys_new id)`` for this key, in the queries resolve_user_id makes.
-
-    The key id is None for a key found only through the legacy users column.
-    """
+    """``(user_id, api_keys_new id)`` for this key, or ``(None, None)``."""
     key_row = find_key_row(client, api_key, "id, user_id")
     if key_row and key_row.get("user_id") is not None:
         return key_row["user_id"], key_row.get("id")
-    legacy = find_legacy_user_row(client, api_key, "id")
-    return (legacy.get("id") if legacy else None), None
+    return None, None
 
 
 def resolve_user_id(client, api_key: str) -> int | None:
-    """User id for this key (api_keys_new by hash, then legacy column)."""
+    """User id for this key (api_keys_new by hash)."""
     return resolve_key_owner(client, api_key)[0]
 
 
 def plaintext_from_row(row: dict[str, Any] | None) -> str | None:
-    """Recover the key from an ``api_keys_new`` row for display to its owner.
+    """Recover the key from an ``api_keys_new`` row by decrypting ``encrypted_key``.
 
-    Uses the plaintext column while it still exists, otherwise decrypts
-    ``encrypted_key``. Returns None if neither is available. Never logs the key.
+    Returns None if the row has no ciphertext or it cannot be decrypted.
+    Never logs the key.
     """
     if not row:
         return None
-    stored = row.get("api_key")
-    if stored and not str(stored).startswith(HASH_REF_PREFIX):
-        return stored
     token = row.get("encrypted_key")
     if not token:
         return None
@@ -243,10 +174,6 @@ def key_label(row: dict[str, Any] | None) -> str:
     if not row:
         return "unknown"
     tail = row.get("last4")
-    if not tail:
-        stored = row.get("api_key")
-        if stored and not str(stored).startswith(HASH_REF_PREFIX):
-            tail = last4(stored)
     return f"...{tail}" if tail else f"key#{row.get('id', '?')}"
 
 
@@ -282,9 +209,6 @@ def masked_key_from_row(row: dict[str, Any] | None) -> str:
     """
     if not row:
         return "unknown"
-    stored = row.get("api_key")
-    if stored and not str(stored).startswith(HASH_REF_PREFIX):
-        return mask_api_key(str(stored)) or "unknown"
     tail = row.get("last4")
     if not tail:
         return f"key#{row.get('id', '?')}"
@@ -309,6 +233,7 @@ def new_key_storage_fields(api_key: str) -> dict[str, Any]:
             "API key creation requires encryption (KEY_VERSION and KEYRING_<version>)."
         ) from e
     return {
+        # Explicit NULL: the column must stay NULL (CHECK constraint).
         "api_key": None,
         "key_hash": key_hash,
         "encrypted_key": encrypted_key,

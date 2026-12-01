@@ -300,6 +300,7 @@ def test_verify_existing_wallet_logs_in_without_creating_a_user(
 @patch("src.routes.wallet_auth.create_api_key")
 @patch("src.routes.wallet_auth.resolve_key_environment")
 @patch("src.routes.wallet_auth.update_api_key")
+@patch("src.routes.wallet_auth.get_api_key_secret_by_id")
 @patch("src.routes.wallet_auth.get_user_api_keys")
 @patch("src.routes.wallet_auth.users_module")
 @patch("src.routes.wallet_auth.get_wallet")
@@ -311,6 +312,7 @@ def test_verify_mints_replacement_key_when_primary_is_expired(
     mock_get_wallet,
     mock_users_module,
     mock_get_user_api_keys,
+    mock_get_secret,
     mock_update_api_key,
     mock_resolve_env,
     mock_create_api_key,
@@ -324,12 +326,15 @@ def test_verify_mints_replacement_key_when_primary_is_expired(
     mock_users_module.get_user_by_id.return_value = {"id": 5, "username": "existing"}
     mock_get_user_api_keys.return_value = [
         {
+            "id": 41,
             "is_primary": True,
             "is_active": True,
-            "api_key": "gw_live_expired",
+            # get_user_api_keys only ever returns the masked form
+            "api_key": "gw_live_...ired",
             "expiration_date": "2020-01-01T00:00:00Z",
         }
     ]
+    mock_get_secret.return_value = "gw_live_expired"
     mock_resolve_env.return_value = ("live", False)
     mock_create_api_key.return_value = ("gw_live_fresh", 2)
 
@@ -354,6 +359,7 @@ def test_verify_mints_replacement_key_when_primary_is_expired(
     )
 
     assert response.status_code == 200
+    mock_get_secret.assert_called_once_with(41, 5)
     mock_update_api_key.assert_called_once_with("gw_live_expired", 5, {"is_active": False})
     _, kwargs = mock_create_api_key.call_args
     assert kwargs["is_primary"] is True
