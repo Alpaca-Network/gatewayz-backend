@@ -171,19 +171,17 @@ def test_image_allowance_covers_large_images():
     assert IMAGE_PART_TOKENS >= 4800
 
 
+def _cached_message(text, marker):
+    part = {"type": "text", "text": text, "cache_control": marker}
+    return [{"role": "user", "content": [part]}]
+
+
 def test_cache_write_multiplier_detection():
     from src.utils.token_estimator import request_cache_write_multiplier as mult
 
     plain = [{"role": "user", "content": "hi"}]
-    five = [{"role": "user", "content": [{"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}]}]
-    hour = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "x", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
-            ],
-        }
-    ]
+    five = _cached_message("x", {"type": "ephemeral"})
+    hour = _cached_message("x", {"type": "ephemeral", "ttl": "1h"})
     assert mult(plain) == 1.0
     assert mult(five) == 1.25
     assert mult(hour) == 2.0
@@ -193,14 +191,7 @@ def test_cache_write_multiplier_detection():
 def test_claude_precheck_prices_input_with_margin_and_cache_writes():
     from src.services.billing import credit_precheck as cp
 
-    hour = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "word " * 400, "cache_control": {"type": "ephemeral", "ttl": "1h"}}
-            ],
-        }
-    ]
+    hour = _cached_message("word " * 400, {"type": "ephemeral", "ttl": "1h"})
     seen = []
     with patch.object(cp, "calculate_cost", side_effect=lambda m, i, o: seen.append(i) or 1.0):
         _, raw, _ = cp.calculate_maximum_cost("anthropic/claude-sonnet-5-5", hour, 100)
@@ -403,7 +394,8 @@ def test_verify_provider_key_maps_statuses(status, expected):
             return SimpleNamespace(status_code=status)
 
     with patch("httpx.AsyncClient", _Client):
-        assert asyncio.run(byok.verify_provider_key("anthropic", "customer-key-placeholder")) is expected
+        verdict = asyncio.run(byok.verify_provider_key("anthropic", "customer-key-placeholder"))
+    assert verdict is expected
 
 
 # --- 3. Price floor ----------------------------------------------------------

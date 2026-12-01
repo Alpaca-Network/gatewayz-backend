@@ -99,9 +99,7 @@ def high_value_price_below_floor(model_id: str, normalized_id: str, pricing: dic
         return True
     ids = f"{model_id} {normalized_id}".lower()
     if "claude" in ids:
-        return (
-            prompt < CLAUDE_MIN_PROMPT_PER_TOKEN or completion < CLAUDE_MIN_COMPLETION_PER_TOKEN
-        )
+        return prompt < CLAUDE_MIN_PROMPT_PER_TOKEN or completion < CLAUDE_MIN_COMPLETION_PER_TOKEN
     return max(prompt, completion) < HIGH_VALUE_MIN_RATE_PER_TOKEN
 
 
@@ -787,9 +785,7 @@ def get_model_pricing(model_id: str) -> dict[str, float]:
                             "found": True,
                             "source": "manual_json",
                         }
-                        if not _usable_price(
-                            model_id, normalized_model_id, manual_float, "manual"
-                        ):
+                        if not _usable_price(model_id, normalized_model_id, manual_float, "manual"):
                             continue
                         with _pricing_cache_lock:
                             _pricing_cache[cache_key] = {
@@ -1012,9 +1008,7 @@ async def get_model_pricing_async(model_id: str) -> dict[str, float]:
                             "found": True,
                             "source": "manual_json",
                         }
-                        if not _usable_price(
-                            model_id, normalized_model_id, manual_float, "manual"
-                        ):
+                        if not _usable_price(model_id, normalized_model_id, manual_float, "manual"):
                             continue
                         with _pricing_cache_lock:
                             _pricing_cache[cache_key] = {
