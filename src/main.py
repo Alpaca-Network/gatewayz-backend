@@ -556,6 +556,8 @@ def create_app() -> FastAPI:
         ("admin", "Admin Operations"),
         ("admin_wayz", "Admin WAYZ Ops"),
         ("admin_status", "Admin Status"),  # Unified status: jobs + integrations + secrets presence
+        # Spend guard: provider spend reconciliation + unbacked-usage accounts.
+        ("admin_spend_guard", "Admin Spend Guard"),
         (
             "admin_staff",
             "Admin Staff Management",

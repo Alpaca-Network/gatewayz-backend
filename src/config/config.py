@@ -920,6 +920,36 @@ class Config:
     # Unset (default) means alerting is a no-op — see startup.py warning.
     OPS_ALERT_EMAIL: str | None = os.environ.get("OPS_ALERT_EMAIL")
 
+    # Spend guard (src/services/spend_guard/): provider-side spend reconciliation
+    # and unbacked-usage alerts. Read-only on billing data unless
+    # SPEND_GUARD_AUTO_SUSPEND is on. See docs/SPEND_GUARD.md.
+    SPEND_GUARD_ENABLED: bool = os.environ.get("SPEND_GUARD_ENABLED", "true").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    SPEND_GUARD_INTERVAL_MINUTES: int = int(os.environ.get("SPEND_GUARD_INTERVAL_MINUTES", "15"))
+    # Alert when provider-reported spend exceeds Gatewayz-recorded provider cost by this much.
+    SPEND_GUARD_GAP_USD: float = float(os.environ.get("SPEND_GUARD_GAP_USD", "5"))
+    # Alert when an account's 24h usage not covered by paid money exceeds this much.
+    SPEND_GUARD_UNBACKED_USD: float = float(os.environ.get("SPEND_GUARD_UNBACKED_USD", "5"))
+    # Alert on unbilled shortfalls / uncharged served requests above this much per 24h.
+    SPEND_GUARD_UNBILLED_MIN_USD: float = float(
+        os.environ.get("SPEND_GUARD_UNBILLED_MIN_USD", "0.01")
+    )
+    SPEND_GUARD_DEDUPE_HOURS: float = float(os.environ.get("SPEND_GUARD_DEDUPE_HOURS", "6"))
+    # Recipient of spend guard alerts. Unset: alerts are logged at ERROR and sent to Sentry only.
+    SPEND_GUARD_ALERT_EMAIL: str | None = os.environ.get("SPEND_GUARD_ALERT_EMAIL")
+    # Comma-separated user ids never alerted or suspended for unbacked usage. Empty by default.
+    SPEND_GUARD_EXEMPT_USER_IDS: str = os.environ.get("SPEND_GUARD_EXEMPT_USER_IDS", "")
+    # Deactivate the API keys of an account whose unbacked usage crosses the threshold.
+    SPEND_GUARD_AUTO_SUSPEND: bool = os.environ.get(
+        "SPEND_GUARD_AUTO_SUSPEND", "false"
+    ).lower() in {"1", "true", "yes"}
+    # Provider admin credentials for the cost APIs (read-only reporting keys).
+    ANTHROPIC_ADMIN_KEY: str | None = os.environ.get("ANTHROPIC_ADMIN_KEY")
+    OPENAI_ADMIN_KEY: str | None = os.environ.get("OPENAI_ADMIN_KEY")
+
     # Admin Credit Grant Safety Controls
     # Maximum single credit grant amount in dollars (default $1000)
     ADMIN_MAX_CREDIT_GRANT: float = float(os.environ.get("ADMIN_MAX_CREDIT_GRANT", "1000"))

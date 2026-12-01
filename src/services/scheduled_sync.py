@@ -1794,3 +1794,101 @@ def stop_emission_epoch_scheduler():
         logger.error("❌ Error stopping emission epoch scheduler: %s", e)
     finally:
         _emission_epoch_scheduler = None
+
+
+# ============================================================================
+# Spend guard (src/services/spend_guard/) -- every SPEND_GUARD_INTERVAL_MINUTES
+# (default 15): compares provider-reported spend with Gatewayz-recorded cost
+# and flags accounts whose usage is not backed by paid money. Runs on every
+# replica; alert dedupe is in the database. Off with SPEND_GUARD_ENABLED=false.
+# ============================================================================
+
+_spend_guard_scheduler: AsyncIOScheduler | None = None
+_last_spend_guard_status: dict[str, Any] = {
+    "last_run_time": None,
+    "last_summary": None,
+    "last_error": None,
+}
+
+
+async def run_scheduled_spend_guard():
+    """Run one spend guard pass in a worker thread and record the job run."""
+    from src.services.spend_guard.runner import run_spend_guard_once
+
+    now = datetime.now(UTC)
+    _last_spend_guard_status["last_run_time"] = now
+    try:
+        summary = await asyncio.to_thread(run_spend_guard_once, now)
+        _last_spend_guard_status["last_summary"] = summary
+        _last_spend_guard_status["last_error"] = None
+        record_job_run(
+            "spend_guard",
+            ok=bool(summary.get("ok")),
+            error=None if summary.get("ok") else "spend guard found issues or errors",
+            summary=summary,
+            duration_ms=int((datetime.now(UTC) - now).total_seconds() * 1000),
+        )
+    except Exception as e:
+        _last_spend_guard_status["last_error"] = type(e).__name__
+        logger.error("Spend guard run EXCEPTION: %s", type(e).__name__)
+        record_job_run(
+            "spend_guard",
+            ok=False,
+            error=type(e).__name__,
+            duration_ms=int((datetime.now(UTC) - now).total_seconds() * 1000),
+        )
+
+
+def start_spend_guard_scheduler():
+    """Start the spend guard APScheduler (app lifespan). First run after one minute."""
+    global _spend_guard_scheduler
+
+    if not Config.SPEND_GUARD_ENABLED:
+        logger.info("Spend guard DISABLED: SPEND_GUARD_ENABLED=false")
+        return
+
+    interval_minutes = max(1, int(Config.SPEND_GUARD_INTERVAL_MINUTES))
+    logger.info("Starting spend guard scheduler (interval: %s min)", interval_minutes)
+    try:
+        _spend_guard_scheduler = AsyncIOScheduler()
+        _spend_guard_scheduler.add_job(
+            run_scheduled_spend_guard,
+            trigger=IntervalTrigger(minutes=interval_minutes),
+            id="spend_guard",
+            name="Spend Guard Job",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(UTC) + timedelta(minutes=1),
+        )
+        _spend_guard_scheduler.start()
+        logger.info("✅ Spend guard scheduler started")
+    except Exception as e:
+        logger.error("❌ Failed to start spend guard scheduler: %s", e)
+
+
+def stop_spend_guard_scheduler():
+    """Stop the spend guard APScheduler (shutdown)."""
+    global _spend_guard_scheduler
+
+    if _spend_guard_scheduler is None:
+        return
+    try:
+        _spend_guard_scheduler.shutdown(wait=True)
+        logger.info("✅ Spend guard scheduler stopped")
+    except Exception as e:
+        logger.error("❌ Error stopping spend guard scheduler: %s", e)
+    finally:
+        _spend_guard_scheduler = None
+
+
+def get_spend_guard_status() -> dict[str, Any]:
+    """In-process status of the spend guard job (this replica only)."""
+    last = _last_spend_guard_status["last_run_time"]
+    return {
+        "enabled": Config.SPEND_GUARD_ENABLED,
+        "interval_minutes": Config.SPEND_GUARD_INTERVAL_MINUTES,
+        "last_run_time": last.isoformat() if last else None,
+        "last_summary": _last_spend_guard_status["last_summary"],
+        "last_error": _last_spend_guard_status["last_error"],
+    }
