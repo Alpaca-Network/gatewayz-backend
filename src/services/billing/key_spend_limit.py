@@ -47,6 +47,7 @@ ERROR_TYPE = "key_spend_limit_reached"
 
 _PAGE_SIZE = 1000  # PostgREST default max rows per request
 
+
 class KeySpendLimitReached(Exception):
     """The key has spent its cap for the current period."""
 
