@@ -220,7 +220,8 @@ class TestDataSeeder:
 
                 key_data = {
                     "user_id": user["id"],
-                    "api_key": api_key,
+                    # The plaintext column must stay NULL (CHECK constraint).
+                    "api_key": None,
                     "key_hash": key_hash,
                     "key_name": f"{env.title()} Key {i + 1}",
                     "environment_tag": env,
@@ -674,7 +675,7 @@ class TestDataSeeder:
             print(f"  User ID: {sample_user['id']}")
             print(f"  Credits: {sample_user['credits']}")
             if sample_keys:
-                print(f"  API Key: {sample_keys[0]['api_key']}")
+                print(f"  API Key: ...{sample_keys[0].get('last4')} (stored hashed; not printable)")
 
 
 def main():

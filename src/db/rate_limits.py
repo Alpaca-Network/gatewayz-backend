@@ -7,7 +7,6 @@ from src.config.supabase_config import get_supabase_client
 from src.db.api_key_lookup import (
     RATE_LIMIT_USAGE_TABLE,
     find_key_row,
-    plaintext_fallback_enabled,
     plaintext_from_row,
     query_by_key,
     rate_limit_key_fields,
@@ -167,8 +166,7 @@ def check_rate_limit(api_key: str, tokens_used: int = 0) -> dict[str, Any]:
             hour_start = now.replace(minute=0, second=0, microsecond=0)
             day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-            # Get current usage for all windows (by key_hash; plaintext fallback
-            # behind API_KEY_PLAINTEXT_FALLBACK for rows written before stage 2)
+            # Get current usage for all windows (by key_hash)
             def _usage(column: str, value: str):
                 return client.table(RATE_LIMIT_USAGE_TABLE).select("*").eq(column, value)
 
@@ -338,7 +336,7 @@ def update_rate_limit_usage(api_key: str, tokens_used: int) -> None:
         if table_exists:
             for window_data in [minute_data, hour_data, day_data]:
                 try:
-                    # Check if record exists (by key_hash, plaintext fallback by flag)
+                    # Check if record exists (by key_hash)
                     def _window(column: str, value: str, window: dict = window_data):
                         return (
                             client.table(RATE_LIMIT_USAGE_TABLE)
@@ -589,7 +587,7 @@ def get_user_rate_limit_configs(user_id: int) -> list[dict[str, Any]]:
             result = (
                 client.table("api_keys_new")
                 .select(
-                    "id, api_key, encrypted_key, key_version, key_name, "
+                    "id, encrypted_key, key_version, key_name, "
                     "rate_limit_config, environment_tag"
                 )
                 .eq("user_id", user_id)
@@ -619,7 +617,7 @@ def get_user_rate_limit_configs(user_id: int) -> list[dict[str, Any]]:
         # Fallback: query without rate_limit_config column
         result = (
             client.table("api_keys_new")
-            .select("id, api_key, encrypted_key, key_version, key_name, environment_tag")
+            .select("id, encrypted_key, key_version, key_name, environment_tag")
             .eq("user_id", user_id)
             .execute()
         )
@@ -909,12 +907,9 @@ def get_rate_limit_alerts(
         )
 
         if api_key:
-            # Alerts written since stage 2 carry hash_ref(key_hash); older rows
-            # carry the plaintext and are matched only while the fallback is on.
-            refs = [rate_limit_key_fields(api_key)["api_key"]]
-            if plaintext_fallback_enabled():
-                refs.append(api_key)
-            query = query.in_("api_key", refs)
+            # Alerts carry hash_ref(key_hash) in api_key, never the key itself
+            # (older plaintext rows were redacted by 20261201173100).
+            query = query.eq("api_key", rate_limit_key_fields(api_key)["api_key"])
 
         result = query.execute()
         return result.data or []

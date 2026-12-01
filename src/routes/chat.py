@@ -325,8 +325,7 @@ def _fallback_get_user(api_key: str):
     try:
         supabase_module = importlib.import_module("src.config.supabase_config")
         client = supabase_module.get_supabase_client()
-        # api_keys_new by key_hash, then legacy users.api_key behind the
-        # API_KEY_PLAINTEXT_FALLBACK flag. Never log the key or table rows.
+        # api_keys_new by key_hash. Never log the key or table rows.
         from src.db.api_key_lookup import find_user_row
 
         user = find_user_row(client, api_key)

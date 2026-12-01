@@ -31,6 +31,9 @@ os.environ.setdefault(
     "STRIPE_WEBHOOK_SECRET", "whsec_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 )
 os.environ.setdefault("FRONTEND_URL", "http://localhost:3000")
+# API keys are looked up by key_hash only (no plaintext fallback), which needs
+# a salt. Fake value; tests that exercise a missing salt delete it themselves.
+os.environ.setdefault("KEY_HASH_SALT", "test-salt-xxxxxxxxxxxxxxxxxxxxxxxx")
 
 # Disable monitoring services during tests to avoid network calls and async task issues
 os.environ.setdefault("PROMETHEUS_ENABLED", "false")

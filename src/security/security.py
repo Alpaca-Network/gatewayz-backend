@@ -242,7 +242,7 @@ def validate_api_key_security(
         logger.debug(f"Checking {table_name} table for API key")
 
         try:
-            # Hash lookup; plaintext fallback only behind API_KEY_PLAINTEXT_FALLBACK
+            # Lookup by key_hash (no plaintext is stored)
             from src.db.api_key_lookup import find_key_row
 
             key_data = find_key_row(client, api_key)

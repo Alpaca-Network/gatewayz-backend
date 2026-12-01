@@ -38,15 +38,17 @@ def main():
 
     try:
         # Try api_keys_new table (newer system)
-        result_new = supabase.table('api_keys_new').select('*').eq('api_key', API_KEY).execute()
+        # Looked up by key_hash (needs KEY_HASH_SALT); no plaintext is stored.
+        from src.db.api_key_lookup import find_key_rows
+        rows = find_key_rows(supabase, API_KEY)
 
-        if result_new.data:
+        if rows:
             print(f"[OK] Found API key in api_keys_new table")
-            key_id = result_new.data[0]['id']
+            key_id = rows[0]['id']
             print(f"[OK] API Key ID: {key_id}")
 
             # Show current data
-            current_data = result_new.data[0]
+            current_data = rows[0]
             print(f"[INFO] Current max_requests: {current_data.get('max_requests')}")
             print(f"[INFO] Current max_tokens: {current_data.get('max_tokens')}")
 

@@ -62,5 +62,4 @@ Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Yellow
 Write-Host "  1. Run: supabase db pull" -ForegroundColor White
 Write-Host "  2. Run: supabase db push" -ForegroundColor White
-Write-Host "  3. Verify: python scripts/utilities/verify_api_key_migration.py" -ForegroundColor White
 Write-Host ""

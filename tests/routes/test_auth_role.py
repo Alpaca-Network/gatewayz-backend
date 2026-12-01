@@ -3,6 +3,7 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 
@@ -27,7 +28,7 @@ class TestAuthResponseIncludesRoleForExistingUser:
             "id": 42,
             "username": "existinguser",
             "email": "existing@example.com",
-            "api_key": "gw_live_existing_1234567890123456789012345678901234567890",
+            "api_key": None,
             "subscription_allowance": 0,
             "purchased_credits": 10.0,
             "credits": 0,
@@ -54,13 +55,26 @@ class TestAuthResponseIncludesRoleForExistingUser:
         query_chain.execute.return_value = MagicMock(
             data=[
                 {
-                    "api_key": "gw_live_existing_1234567890123456789012345678901234567890",
+                    # The key comes back by decrypting encrypted_key; the
+                    # plaintext columns are always NULL.
+                    "id": 1,
+                    "encrypted_key": "ciphertext",
+                    "key_version": 1,
                     "is_primary": True,
                     "created_at": "2026-01-01",
                 }
             ]
         )
         return client_mock
+
+    @pytest.fixture(autouse=True)
+    def _decrypt(self):
+        with patch(
+            "src.db.api_key_lookup.decrypt_api_key",
+            # Fake key built at runtime so secret scanners do not flag it.
+            return_value="gw_live_existing_" + "1234567890" * 4,
+        ):
+            yield
 
     def test_admin_role_surfaces_in_response(self):
         existing_user = self._existing_user(role="admin")

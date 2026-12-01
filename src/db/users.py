@@ -7,14 +7,7 @@ from typing import Any
 
 from src.config.config import Config
 from src.config.supabase_config import get_supabase_client
-from src.db.api_key_lookup import (
-    find_key_row,
-    find_legacy_user_row,
-    key_label,
-    new_key_storage_fields,
-    resolve_key_owner,
-    resolve_user_id,
-)
+from src.db.api_key_lookup import find_key_row, key_label, resolve_key_owner, resolve_user_id
 from src.db.api_keys import create_api_key, get_api_key_by_key
 from src.utils.api_key_lookup import mask_api_key_for_logging
 from src.utils.crypto import last4
@@ -93,121 +86,6 @@ def _is_temporary_api_key(api_key: str) -> bool:
         return len(api_key) < 40
 
     return False
-
-
-def _clear_legacy_key_column(client, user_id: int) -> None:
-    """Drop the plaintext users.api_key once the key lives in api_keys_new.
-
-    The key keeps authenticating through api_keys_new (by key_hash), which
-    every lookup tries before the legacy column. Best-effort.
-    """
-    try:
-        client.table("users").update({"api_key": None}).eq("id", user_id).execute()
-    except Exception as e:
-        logger.warning(
-            "Could not clear legacy users.api_key for user %s: %s",
-            sanitize_for_logging(str(user_id)),
-            type(e).__name__,
-        )
-
-
-def _migrate_legacy_api_key(client, user: dict[str, Any], api_key: str) -> bool:
-    """Migrate a legacy API key from users.api_key to api_keys_new table.
-
-    This function is called automatically when a legacy key is detected during
-    authentication. It creates a corresponding entry in api_keys_new with
-    appropriate defaults, allowing the user to benefit from the new key features.
-
-    IMPORTANT: Temporary keys (short keys created during user registration that
-    should have been replaced) are NOT migrated. Instead, they will be handled
-    by the auth flow which creates a new proper key.
-
-    Args:
-        client: Supabase client instance
-        user: User dictionary containing at least 'id' and optionally 'created_at'
-        api_key: The legacy API key to migrate
-
-    Returns:
-        True if migration succeeded, False otherwise
-    """
-    try:
-        user_id = user.get("id")
-        if not user_id:
-            logger.error("Cannot migrate legacy key: user has no ID")
-            return False
-
-        # Don't migrate temporary keys - they should be replaced with proper keys
-        if _is_temporary_api_key(api_key):
-            logger.warning(
-                "Detected temporary API key for user %s (length: %d). "
-                "Skipping migration - this key should be replaced with a proper key.",
-                sanitize_for_logging(str(user_id)),
-                len(api_key),
-            )
-            return False
-
-        # Check if key already exists in api_keys_new (race condition protection)
-        with track_database_query(table="api_keys_new", operation="select"):
-            existing = find_key_row(client, api_key, "id")
-
-        if existing:
-            logger.debug("Legacy key already exists in api_keys_new, skipping migration")
-            _clear_legacy_key_column(client, user_id)
-            return True  # Already migrated
-
-        # Determine environment tag from key prefix
-        if api_key.startswith("gw_test_"):
-            environment_tag = "test"
-        elif api_key.startswith("gw_staging_"):
-            environment_tag = "staging"
-        elif api_key.startswith("gw_dev_"):
-            environment_tag = "development"
-        else:
-            environment_tag = "live"
-
-        # Prepare migration payload matching the SQL migration
-        # Stored as hash + ciphertext + last4; the plaintext is not copied.
-        migration_payload = {
-            "user_id": user_id,
-            **new_key_storage_fields(api_key),
-            "key_name": "Legacy Primary Key (auto-migrated)",
-            "environment_tag": environment_tag,
-            "is_primary": True,
-            "is_active": True,
-            "scope_permissions": {"read": ["*"], "write": ["*"], "admin": ["*"]},
-            "ip_allowlist": [],
-            "domain_referrers": [],
-            "created_at": user.get("created_at", datetime.now(UTC).isoformat()),
-            "updated_at": datetime.now(UTC).isoformat(),
-        }
-
-        # Insert the migrated key
-        with track_database_query(table="api_keys_new", operation="insert"):
-            result = client.table("api_keys_new").insert(migration_payload).execute()
-
-        if result.data:
-            logger.info(
-                "Auto-migrated legacy API key for user %s to api_keys_new (env: %s)",
-                sanitize_for_logging(str(user_id)),
-                environment_tag,
-            )
-            _clear_legacy_key_column(client, user_id)
-            return True
-        else:
-            logger.warning(
-                "Migration insert returned no data for user %s",
-                sanitize_for_logging(str(user_id)),
-            )
-            return False
-
-    except Exception as e:
-        # Log but don't raise - migration failure shouldn't block authentication
-        logger.error(
-            "Failed to auto-migrate legacy API key for user %s: %s",
-            sanitize_for_logging(str(user.get("id", "unknown"))),
-            sanitize_for_logging(str(e)),
-        )
-        return False
 
 
 def create_enhanced_user(
@@ -318,39 +196,6 @@ def create_enhanced_user(
         raise RuntimeError(f"Failed to create enhanced user: {e}")
 
 
-def _schedule_background_migration(client, user: dict[str, Any], api_key: str) -> None:
-    """Schedule legacy API key migration to run in background (non-blocking).
-
-    This allows legacy keys to authenticate immediately without waiting for migration.
-    Migration happens asynchronously after the auth response is sent.
-    """
-    import threading
-
-    def do_migration():
-        try:
-            migrated = _migrate_legacy_api_key(client, user, api_key)
-            if migrated:
-                logger.info(
-                    "Background migration completed for user %s",
-                    sanitize_for_logging(str(user.get("id"))),
-                )
-            else:
-                logger.debug(
-                    "Background migration skipped/failed for user %s (may already exist)",
-                    sanitize_for_logging(str(user.get("id"))),
-                )
-        except Exception as e:
-            logger.warning(
-                "Background migration error for user %s: %s",
-                sanitize_for_logging(str(user.get("id"))),
-                sanitize_for_logging(str(e)),
-            )
-
-    # Run migration in background thread - don't block auth
-    thread = threading.Thread(target=do_migration, daemon=True)
-    thread.start()
-
-
 def _migrate_legacy_credit_balance(client, user: dict[str, Any]) -> None:
     """Persist a legacy ``users.credits`` balance into the tiered balance fields.
 
@@ -409,12 +254,9 @@ def _migrate_legacy_credit_balance(client, user: dict[str, Any]) -> None:
 
 
 def _get_user_uncached(api_key: str) -> dict[str, Any] | None:
-    """Internal function: Get user by API key from database (no caching)
+    """Internal function: Get user by API key from database (no caching).
 
-    PERF OPTIMIZATIONS:
-    1. Legacy keys authenticate immediately without blocking on migration
-    2. Migration runs in background thread after auth succeeds
-    3. Reduced logging for common paths
+    The key is found in api_keys_new by key_hash; there is no plaintext lookup.
     """
     try:
         client = get_supabase_client()
@@ -494,64 +336,10 @@ def _get_user_uncached(api_key: str) -> dict[str, Any] | None:
                     _migrate_legacy_credit_balance(client, user)
                     return user
             except (DatabaseResultError, KeyError) as e:
-                logger.warning(
-                    f"Error extracting API key data: {e}. Falling back to legacy lookup."
-                )
+                logger.warning(f"Error extracting API key data: {e}.")
 
-        # Fallback: Check if this is a legacy key (for backward compatibility during migration)
-        # PERF: Legacy keys are allowed to authenticate immediately - no blocking
-        # Only while API_KEY_PLAINTEXT_FALLBACK is on (find_legacy_user_row).
-        with track_database_query(table="users", operation="select"):
-            user = find_legacy_user_row(client, api_key)
-        if user:
-
-            # Same revocation gap as the api_keys_new branch above, for the
-            # legacy users.api_key column: a deactivated user must not keep
-            # authenticating via their legacy key. revoke_user_keys
-            # (src/db/staff.py) clears both api_keys_new.is_active AND
-            # users.api_key for exactly this reason -- but is_active is
-            # checked here too, defense in depth, for any row deactivated by
-            # another path.
-            if not user.get("is_active", True):
-                logger.info(
-                    "Legacy API key %s belongs to an inactive user; treating as no user",
-                    mask_api_key_for_logging(api_key),
-                )
-                return None
-
-            logger.info(
-                "Legacy users.api_key column used for user %s (key %s)",
-                user.get("id"),
-                mask_api_key_for_logging(api_key),
-            )
-
-            # Check if this is a temporary key that should be replaced
-            if _is_temporary_api_key(api_key):
-                logger.debug(
-                    "Temporary API key detected for user %s (length: %d) - allowing auth",
-                    user.get("id"),
-                    len(api_key),
-                )
-                # Mark the user as having an unmigrated temporary key
-                user["_has_temporary_key"] = True
-                # Allow auth to proceed - temporary keys work fine
-                _migrate_legacy_credit_balance(client, user)
-                return user
-
-            # PERF: Allow legacy key auth immediately, migrate in background
-            # This removes the blocking migration from the auth hot path
-            logger.debug(
-                "Legacy API key detected for user %s - scheduling background migration",
-                user.get("id"),
-            )
-
-            # Schedule non-blocking background migration
-            _schedule_background_migration(client, user, api_key)
-
-            # Return user immediately - don't wait for migration
-            _migrate_legacy_credit_balance(client, user)
-            return user
-
+        # No legacy users.api_key fallback: that column holds no keys any more
+        # (20261201173100_null_plaintext_api_keys.sql).
         return None
 
     except Exception as e:
@@ -2091,10 +1879,16 @@ def record_usage(
 
 
 def get_user_usage_metrics(api_key: str) -> dict[str, Any]:
+    """Usage metrics for the user who owns this key.
+
+    The key is resolved to a user id by key_hash; the aggregate comes from
+    get_user_usage_metrics_by_user_id(p_user_id), which reads usage_records by
+    user_id. (The old get_user_usage_metrics(user_api_key text) filtered on the
+    plaintext key and is dropped by 20261201173000.)
+    """
     try:
         client = get_supabase_client()
 
-        # api_keys_new by key_hash first, then the legacy column (fallback flag)
         user_id = resolve_user_id(client, api_key)
         if user_id is None:
             return None
@@ -2113,8 +1907,7 @@ def get_user_usage_metrics(api_key: str) -> dict[str, Any]:
             user_result.data[0].get("subscription_allowance", 0) or 0
         )
 
-        # Use the database function to get usage metrics
-        result = client.rpc("get_user_usage_metrics", {"user_api_key": api_key}).execute()
+        result = client.rpc("get_user_usage_metrics_by_user_id", {"p_user_id": user_id}).execute()
 
         if not result.data:
             # If no usage data, return empty metrics
@@ -2139,22 +1932,28 @@ def get_user_usage_metrics(api_key: str) -> dict[str, Any]:
 
         metrics = result.data[0]
 
+        def _num(name: str) -> float:
+            return float(metrics.get(name) or 0)
+
+        def _int(name: str) -> int:
+            return int(metrics.get(name) or 0)
+
         return {
             "user_id": user_id,
             "current_credits": current_credits,
             "usage_metrics": {
-                "total_requests": metrics["total_requests"],
-                "total_tokens": metrics["total_tokens"],
-                "total_cost": float(metrics["total_cost"]),
-                "requests_today": metrics["requests_today"],
-                "tokens_today": metrics["tokens_today"],
-                "cost_today": float(metrics["cost_today"]),
-                "requests_this_month": metrics["requests_this_month"],
-                "tokens_this_month": metrics["tokens_this_month"],
-                "cost_this_month": float(metrics["cost_this_month"]),
-                "average_tokens_per_request": float(metrics["average_tokens_per_request"]),
-                "most_used_model": metrics["most_used_model"] or "No models used",
-                "last_request_time": metrics["last_request_time"],
+                "total_requests": _int("total_requests"),
+                "total_tokens": _int("total_tokens"),
+                "total_cost": _num("total_cost"),
+                "requests_today": _int("requests_today"),
+                "tokens_today": _int("tokens_today"),
+                "cost_today": _num("cost_today"),
+                "requests_this_month": _int("requests_this_month"),
+                "tokens_this_month": _int("tokens_this_month"),
+                "cost_this_month": _num("cost_this_month"),
+                "average_tokens_per_request": _num("average_tokens_per_request"),
+                "most_used_model": metrics.get("most_used_model") or "No models used",
+                "last_request_time": metrics.get("last_request_time"),
             },
         }
 
@@ -2191,7 +1990,7 @@ def get_admin_monitor_data() -> dict[str, Any]:
             # Then get user data for credit calculations (limited to avoid memory issues)
             users_result = (
                 client.table("users")
-                .select("id, purchased_credits, subscription_allowance, api_key")
+                .select("id, purchased_credits, subscription_allowance")
                 .limit(10000)
                 .execute()
             )
@@ -2300,16 +2099,8 @@ def get_admin_monitor_data() -> dict[str, Any]:
         user_id_to_api_key = {}
         api_key_to_user_id = {}
 
-        # First, build mappings from already-fetched users data
-        # Keys are identified by a non-secret label ("...a1b2"), never plaintext.
-        for user in users:
-            user_id = user.get("id")
-            api_key = key_label(user) if user.get("api_key") else None
-            if user_id and api_key:
-                user_id_to_api_key[user_id] = api_key
-                api_key_to_user_id[api_key] = user_id
-
-        # Also check api_keys_new table for users who might not have api_key in users table
+        # Keys are identified by a non-secret label ("...a1b2") from
+        # api_keys_new, never plaintext (users.api_key holds no keys).
         try:
             api_keys_result = (
                 client.table("api_keys_new")

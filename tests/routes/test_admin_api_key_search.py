@@ -1,9 +1,9 @@
-"""Admin user search by API key after plaintext keys were removed.
+"""Admin user search by API key now that no plaintext key is stored.
 
-New keys have only key_hash, encrypted_key and last4, so the old
-``ilike("api_keys_new.api_key", ...)`` cannot find them. A 4-character query
-now also matches ``last4``; a full key also matches ``key_hash``. The plaintext
-ilike stays as a fallback for legacy rows.
+Keys have only key_hash, encrypted_key and last4. A 4-character query matches
+``last4``; a full key matches ``key_hash``. Anything else matches no user: the
+old ``ilike("api_keys_new.api_key", ...)`` fallback is gone (the column is
+always NULL).
 """
 
 from unittest.mock import MagicMock, patch
@@ -38,27 +38,24 @@ def _isolate_dependency_overrides():
 
 
 class TestSearchFilter:
-    def test_four_characters_match_last4_or_legacy_plaintext(self):
-        assert _api_key_search_filter("a1B2") == "last4.eq.a1B2,api_key.ilike.*a1B2*"
+    def test_four_characters_match_last4(self):
+        assert _api_key_search_filter("a1B2") == ("last4", "a1B2")
 
-    def test_full_key_matches_hash_or_legacy_plaintext(self):
-        expected_hash = sha256_key_hash(FULL_KEY)
-        assert _api_key_search_filter(FULL_KEY) == (
-            f"key_hash.eq.{expected_hash},api_key.ilike.*{FULL_KEY}*"
-        )
+    def test_full_key_matches_hash(self):
+        assert _api_key_search_filter(FULL_KEY) == ("key_hash", sha256_key_hash(FULL_KEY))
 
     def test_full_key_is_trimmed(self):
         assert _api_key_search_filter(f"  {FULL_KEY}\n") == _api_key_search_filter(FULL_KEY)
 
     @pytest.mark.parametrize("query", ["gw_live", "abc", "abcde", "gw_live_short"])
-    def test_other_queries_keep_the_legacy_ilike(self, query):
+    def test_other_queries_match_nothing(self, query):
         assert _api_key_search_filter(query) is None
 
     @pytest.mark.parametrize("query", ["ab,c", "a.b)", "ab c", "a*b%", ""])
-    def test_unsafe_characters_never_reach_an_or_filter(self, query):
+    def test_unsafe_characters_match_nothing(self, query):
         assert _api_key_search_filter(query) is None
 
-    def test_missing_salt_falls_back_to_legacy(self, monkeypatch):
+    def test_missing_salt_matches_nothing(self, monkeypatch):
         monkeypatch.delenv("KEY_HASH_SALT", raising=False)
         assert _api_key_search_filter(FULL_KEY) is None
 
@@ -78,10 +75,14 @@ class _FakeQuery:
         self._rec["or"].append((filters, reference_table))
         return self
 
+    def eq(self, column, value):
+        self._rec["eq"].append((column, value))
+        return self
+
     def _noop(self, *args, **kwargs):
         return self
 
-    eq = order = range = limit = _noop
+    order = range = limit = _noop
 
     def execute(self):
         return MagicMock(data=[{"id": 7, "email": "a@example.com", "api_keys_new": []}], count=1)
@@ -96,7 +97,7 @@ class _FakeClient:
 
 
 def _get(path):
-    rec = {"ilike": [], "or": []}
+    rec = {"ilike": [], "or": [], "eq": []}
     with patch("src.db.client.get_db", return_value=_FakeClient(rec)):
         response = client.get(path)
     return response, rec
@@ -104,27 +105,26 @@ def _get(path):
 
 @pytest.mark.parametrize("path", ["/admin/users", "/admin/users/stats"])
 class TestRoutes:
-    def test_last4_search_uses_or_filter_on_api_keys_new(self, path):
+    def test_last4_search_filters_last4(self, path):
         response, rec = _get(f"{path}?api_key=a1B2")
 
         assert response.status_code == 200
-        assert rec["or"], "4-character search did not use the last4 filter"
-        assert all(f == ("last4.eq.a1B2,api_key.ilike.*a1B2*", "api_keys_new") for f in rec["or"])
+        assert ("api_keys_new.last4", "a1B2") in rec["eq"]
+        assert not rec["or"]
         assert not [c for c, _ in rec["ilike"] if c.startswith("api_keys_new")]
 
     def test_full_key_search_uses_hash(self, path):
         response, rec = _get(f"{path}?api_key={FULL_KEY}")
 
         assert response.status_code == 200
-        assert rec["or"]
-        expected_hash = sha256_key_hash(FULL_KEY)
-        for filters, table in rec["or"]:
-            assert table == "api_keys_new"
-            assert filters.startswith(f"key_hash.eq.{expected_hash},")
+        assert ("api_keys_new.key_hash", sha256_key_hash(FULL_KEY)) in rec["eq"]
+        assert FULL_KEY not in [v for _, v in rec["eq"]]
+        assert not rec["or"]
 
-    def test_partial_search_keeps_legacy_ilike(self, path):
+    def test_partial_search_matches_no_user(self, path):
         response, rec = _get(f"{path}?api_key=gw_live")
 
         assert response.status_code == 200
+        assert ("api_keys_new.id", -1) in rec["eq"]
         assert not rec["or"]
-        assert ("api_keys_new.api_key", "%gw_live%") in rec["ilike"]
+        assert not [c for c, _ in rec["ilike"] if c.startswith("api_keys_new")]

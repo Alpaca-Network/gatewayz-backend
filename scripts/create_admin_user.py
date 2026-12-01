@@ -23,6 +23,8 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from supabase import create_client, Client
+
+from src.db.api_key_lookup import new_key_storage_fields
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -134,7 +136,8 @@ def create_admin_user(
 
         api_key_data = {
             "user_id": user_id,
-            "api_key": api_key,
+            # Hash + ciphertext + last4; the plaintext column must stay NULL.
+            **new_key_storage_fields(api_key),
             "key_name": "Primary Admin Key",
             "environment_tag": "live",
             "is_primary": True,

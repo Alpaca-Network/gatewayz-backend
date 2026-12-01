@@ -528,7 +528,7 @@ def validate_api_key(api_key: str) -> dict[str, Any] | None:
 
         # Check if key exists in api_keys_new table
         try:
-            # Hash lookup; plaintext fallback only behind API_KEY_PLAINTEXT_FALLBACK
+            # Lookup by key_hash (no plaintext is stored)
             key_data = find_key_row(client, api_key)
 
             if key_data:
@@ -1073,7 +1073,7 @@ def get_api_key_secret_by_id(key_id: int, user_id: int) -> str | None:
         client = get_supabase_client()
         result = (
             client.table("api_keys_new")
-            .select("id, api_key, encrypted_key, key_version")
+            .select("id, encrypted_key, key_version")
             .eq("id", key_id)
             .eq("user_id", user_id)
             .execute()
@@ -1205,7 +1205,7 @@ def get_api_key_by_key(api_key: str) -> dict[str, Any] | None:
     """
 
     def _fetch_key(client):
-        # Hash lookup; plaintext fallback only behind API_KEY_PLAINTEXT_FALLBACK
+        # Lookup by key_hash (no plaintext is stored)
         return find_key_row(client, api_key)
 
     try:

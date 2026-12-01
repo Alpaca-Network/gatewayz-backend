@@ -4,7 +4,6 @@ Comprehensive tests for db_security module
 
 Tests cover:
 - Secure API key creation with encryption
-- API key validation with security checks
 - API key rotation
 - Audit log retrieval
 - Bulk key rotation
@@ -27,7 +26,6 @@ from src.db_security import (
     create_secure_api_key,
     get_audit_logs,
     rotate_api_key,
-    validate_secure_api_key,
 )
 
 # ============================================================
@@ -108,7 +106,6 @@ class TestCreateSecureAPIKey:
     """Test secure API key creation"""
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -119,7 +116,6 @@ class TestCreateSecureAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -129,7 +125,6 @@ class TestCreateSecureAPIKey:
         # Setup mocks
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         mock_check_uniqueness.return_value = True
@@ -151,7 +146,6 @@ class TestCreateSecureAPIKey:
         mock_audit_logger.log_api_key_creation.assert_called_once()
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -162,7 +156,6 @@ class TestCreateSecureAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -171,7 +164,6 @@ class TestCreateSecureAPIKey:
         """Test API key creation with expiration"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         mock_check_uniqueness.return_value = True
@@ -192,7 +184,6 @@ class TestCreateSecureAPIKey:
         assert api_keys_insert["expiration_date"] is not None
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -203,7 +194,6 @@ class TestCreateSecureAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -212,7 +202,6 @@ class TestCreateSecureAPIKey:
         """Test API key creation with IP allowlist"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         mock_check_uniqueness.return_value = True
@@ -244,7 +233,6 @@ class TestCreateSecureAPIKey:
         assert "already exists" in str(exc_info.value)
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -255,7 +243,6 @@ class TestCreateSecureAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -264,7 +251,6 @@ class TestCreateSecureAPIKey:
         """Test API key creation when insert fails"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         mock_check_uniqueness.return_value = True
@@ -280,7 +266,6 @@ class TestCreateSecureAPIKey:
         assert "Failed to create" in str(exc_info.value)
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -291,7 +276,6 @@ class TestCreateSecureAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -300,7 +284,6 @@ class TestCreateSecureAPIKey:
         """Test API key creation with custom scope permissions"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         mock_check_uniqueness.return_value = True
@@ -325,289 +308,6 @@ class TestCreateSecureAPIKey:
 
 
 # ============================================================
-# TEST CLASS: Validate Secure API Key
-# ============================================================
-
-
-class TestValidateSecureAPIKey:
-    """Test secure API key validation"""
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    def test_validate_secure_api_key_success(
-        self,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test successful API key validation"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        # Mock key lookup returns sample key
-        table_mock.execute.side_effect = [
-            Mock(data=[sample_api_key_data]),  # select
-            Mock(data=[{"updated": True}]),  # update last_used_at
-        ]
-
-        mock_security_manager.decrypt_api_key.return_value = "gw_live_test_key_12345"
-
-        result = validate_secure_api_key("gw_live_test_key_12345")
-
-        assert result is not None
-        assert result["user_id"] == 100
-        assert result["key_id"] == 1
-        assert result["is_active"] is True
-
-        # Verify audit log was called
-        mock_audit_logger.log_api_key_usage.assert_called_once()
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    def test_validate_secure_api_key_not_found(
-        self,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-    ):
-        """Test validation with non-existent key"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        # No keys in database
-        table_mock.execute.return_value = Mock(data=[])
-
-        result = validate_secure_api_key("gw_live_invalid_key")
-
-        assert result is None
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    def test_validate_secure_api_key_inactive(
-        self,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test validation with inactive key"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        # Mark key as inactive
-        sample_api_key_data["is_active"] = False
-
-        table_mock.execute.return_value = Mock(data=[sample_api_key_data])
-        mock_security_manager.decrypt_api_key.return_value = "gw_live_test_key_12345"
-
-        result = validate_secure_api_key("gw_live_test_key_12345")
-
-        assert result is None
-
-        # Verify security violation was logged
-        mock_audit_logger.log_security_violation.assert_called_with(
-            "INACTIVE_KEY", 100, 1, "Key 1 is inactive", None
-        )
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    def test_validate_secure_api_key_expired(
-        self,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test validation with expired key"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        # Set expiration to past date
-        past_date = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-        sample_api_key_data["expiration_date"] = past_date
-
-        table_mock.execute.return_value = Mock(data=[sample_api_key_data])
-        mock_security_manager.decrypt_api_key.return_value = "gw_live_test_key_12345"
-
-        result = validate_secure_api_key("gw_live_test_key_12345")
-
-        assert result is None
-
-        # Verify expiration violation was logged
-        mock_audit_logger.log_security_violation.assert_called_with(
-            "EXPIRED_KEY", 100, 1, "Key 1 has expired", None
-        )
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    @patch("src.db_security.validate_ip_allowlist")
-    def test_validate_secure_api_key_ip_not_allowed(
-        self,
-        mock_validate_ip,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test validation with disallowed IP"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        sample_api_key_data["ip_allowlist"] = ["192.168.1.1"]
-
-        table_mock.execute.return_value = Mock(data=[sample_api_key_data])
-        mock_security_manager.decrypt_api_key.return_value = "gw_live_test_key_12345"
-        mock_validate_ip.return_value = False  # IP not allowed
-
-        result = validate_secure_api_key("gw_live_test_key_12345", client_ip="10.0.0.1")
-
-        assert result is None
-
-        # Verify IP violation was logged
-        mock_audit_logger.log_security_violation.assert_called_with(
-            "IP_NOT_ALLOWED", 100, 1, "IP 10.0.0.1 not in allowlist", "10.0.0.1"
-        )
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    @patch("src.db_security.validate_domain_referrers")
-    def test_validate_secure_api_key_domain_not_allowed(
-        self,
-        mock_validate_domain,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test validation with disallowed domain"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        sample_api_key_data["domain_referrers"] = ["example.com"]
-
-        table_mock.execute.return_value = Mock(data=[sample_api_key_data])
-        mock_security_manager.decrypt_api_key.return_value = "gw_live_test_key_12345"
-        mock_validate_domain.return_value = False  # Domain not allowed
-
-        result = validate_secure_api_key("gw_live_test_key_12345", referer="https://malicious.com")
-
-        assert result is None
-
-        # Verify domain violation was logged
-        mock_audit_logger.log_security_violation.assert_called_with(
-            "DOMAIN_NOT_ALLOWED", 100, 1, "Referer https://malicious.com not in allowlist", None
-        )
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    def test_validate_secure_api_key_request_limit_exceeded(
-        self,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test validation when request limit is exceeded"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        # Set request limit reached
-        sample_api_key_data["max_requests"] = 1000
-        sample_api_key_data["requests_used"] = 1000
-
-        table_mock.execute.return_value = Mock(data=[sample_api_key_data])
-        mock_security_manager.decrypt_api_key.return_value = "gw_live_test_key_12345"
-
-        result = validate_secure_api_key("gw_live_test_key_12345")
-
-        assert result is None
-
-        # Verify limit violation was logged
-        mock_audit_logger.log_security_violation.assert_called_with(
-            "REQUEST_LIMIT_EXCEEDED", 100, 1, "Key 1 request limit reached", None
-        )
-
-    @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
-    @patch("src.db_security.get_audit_logger")
-    def test_validate_plain_text_key(
-        self,
-        mock_get_audit,
-        mock_get_security,
-        mock_get_client,
-        mock_supabase_client,
-        mock_security_manager,
-        mock_audit_logger,
-        sample_api_key_data,
-    ):
-        """Test validation of plain text (legacy) key"""
-        supabase_client, table_mock = mock_supabase_client
-        mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
-        mock_get_audit.return_value = mock_audit_logger
-
-        # Store plain text key instead of encrypted
-        plain_key = "gw_live_plain_key_12345"
-        sample_api_key_data["api_key"] = plain_key
-
-        table_mock.execute.side_effect = [
-            Mock(data=[sample_api_key_data]),
-            Mock(data=[{"updated": True}]),
-        ]
-
-        # Decryption will fail, fallback to plain text
-        mock_security_manager.decrypt_api_key.side_effect = Exception("Decryption failed")
-
-        result = validate_secure_api_key(plain_key)
-
-        assert result is not None
-        assert result["user_id"] == 100
-
-
-# ============================================================
 # TEST CLASS: Rotate API Key
 # ============================================================
 
@@ -616,7 +316,6 @@ class TestRotateAPIKey:
     """Test API key rotation"""
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -625,7 +324,6 @@ class TestRotateAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -635,7 +333,6 @@ class TestRotateAPIKey:
         """Test successful API key rotation"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         # Mock key lookup and update
@@ -659,12 +356,10 @@ class TestRotateAPIKey:
         mock_audit_logger.log_api_key_creation.assert_called_once()
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     def test_rotate_api_key_not_found(
         self,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -673,7 +368,6 @@ class TestRotateAPIKey:
         """Test rotation with non-existent key"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         # Key not found
@@ -685,7 +379,6 @@ class TestRotateAPIKey:
         assert "Failed to rotate" in str(exc_info.value)
 
     @patch("src.db_security.get_supabase_client")
-    @patch("src.db_security.get_security_manager")
     @patch("src.db_security.get_audit_logger")
     @patch("src.db_security.generate_secure_api_key")
     @patch("src.db_security.new_key_storage_fields")
@@ -694,7 +387,6 @@ class TestRotateAPIKey:
         mock_hash_key,
         mock_generate_key,
         mock_get_audit,
-        mock_get_security,
         mock_get_client,
         mock_supabase_client,
         mock_security_manager,
@@ -704,7 +396,6 @@ class TestRotateAPIKey:
         """Test API key rotation with new name"""
         supabase_client, table_mock = mock_supabase_client
         mock_get_client.return_value = supabase_client
-        mock_get_security.return_value = mock_security_manager
         mock_get_audit.return_value = mock_audit_logger
 
         table_mock.execute.side_effect = [

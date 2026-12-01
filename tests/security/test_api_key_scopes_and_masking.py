@@ -72,8 +72,9 @@ class TestMasking:
             assert api_key_lookup.masked_key_from_row(row) == "gw_live_...a1b2"
         dec.assert_not_called()
 
-    def test_mask_from_row_with_legacy_plaintext_column(self):
-        assert api_key_lookup.masked_key_from_row({"api_key": FULL_KEY}) == "gw_live_...a1b2"
+    def test_mask_from_row_ignores_a_plaintext_column(self):
+        # The column is always NULL now; even if set, it is never read.
+        assert api_key_lookup.masked_key_from_row({"id": 9, "api_key": FULL_KEY}) == "key#9"
 
     def test_mask_from_row_without_last4(self):
         assert api_key_lookup.masked_key_from_row({"id": 9, "api_key": "hash:abc"}) == "key#9"
@@ -117,7 +118,7 @@ class TestDbReadsAreMasked:
             patch.object(api_key_lookup, "decrypt_api_key", return_value=FULL_KEY) as dec,
         ):
             keys = db.get_user_api_keys(5)
-        assert [k["api_key"] for k in keys] == ["gw_live_...a1b2", "gw_live_...a1b2"]
+        assert [k["api_key"] for k in keys] == ["gw_live_...a1b2", "key#23"]
         assert all(FULL_KEY not in str(k) for k in keys)
         dec.assert_not_called()
 
