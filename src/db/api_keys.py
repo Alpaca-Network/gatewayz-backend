@@ -19,6 +19,7 @@ from src.db.api_key_lookup import (
 from src.db.plans import check_plan_entitlements
 from src.db.postgrest_schema import is_schema_cache_error
 from src.db.rate_limit_defaults import default_rate_limit_config
+from src.services.billing.key_spend_limit import key_cap
 from src.services.key_scopes import inference_only_scopes
 from src.utils.api_key_lookup import mask_api_key_for_logging
 from src.utils.db_safety import DatabaseResultError, safe_get_first
@@ -34,6 +35,12 @@ def _pct(used: int, limit: int | None) -> float | None:
     if not limit:
         return None
     return round(min(100.0, (used / float(limit)) * 100.0), 6)
+
+
+def _spend_limit_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """The key's dollar cap as returned by the API (no spend lookup here)."""
+    limit, period = key_cap(row)
+    return {"spend_limit_usd": limit, "spend_limit_period": period}
 
 
 def _is_schema_cache_error(error: Exception) -> bool:
@@ -128,6 +135,8 @@ def create_api_key(
     is_primary: bool = False,
     subscription_status: str = "trial",
     purpose: str | None = None,
+    spend_limit_usd: float | None = None,
+    spend_limit_period: str | None = None,
 ) -> tuple[str, int]:
     """Create a new API key for a user
 
@@ -225,6 +234,12 @@ def create_api_key(
 
         if purpose is not None:
             base_api_key_data["purpose"] = purpose
+        # Per-key dollar cap: only sent when set, so key creation keeps working
+        # if the columns (migration 20261130000000) are not deployed yet.
+        if spend_limit_usd is not None:
+            base_api_key_data["spend_limit_usd"] = spend_limit_usd
+        if spend_limit_period is not None:
+            base_api_key_data["spend_limit_period"] = spend_limit_period
 
         # Add trial data if this is a primary key
         base_api_key_data.update(trial_data)
@@ -382,6 +397,7 @@ def get_user_api_keys(user_id: int) -> list[dict[str, Any]]:
                     "updated_at": key.get("updated_at"),
                     "last_used_at": key.get("last_used_at"),
                     "purpose": key.get("purpose") or "general",
+                    **_spend_limit_fields(key),
                 }
 
                 keys.append(key_data)
@@ -760,6 +776,8 @@ def update_api_key(api_key: str, user_id: int, updates: dict[str, Any]) -> bool:
             "domain_referrers",
             "is_active",
             "purpose",
+            "spend_limit_usd",
+            "spend_limit_period",
         ]
 
         for field, value in updates.items():
@@ -1036,6 +1054,7 @@ def get_api_key_by_id(key_id: int, user_id: int) -> dict[str, Any] | None:
             "updated_at": key_data.get("updated_at"),
             "last_used_at": key_data.get("last_used_at"),
             "purpose": key_data.get("purpose") or "general",
+            **_spend_limit_fields(key_data),
         }
 
     except Exception as e:

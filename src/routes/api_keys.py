@@ -27,6 +27,11 @@ from src.services.auth_rate_limiting import (
     AuthRateLimitType,
     check_auth_rate_limit,
 )
+from src.services.billing.key_spend_limit import (
+    key_spend_summary,
+    validate_spend_limit,
+    validate_spend_period,
+)
 from src.services.key_purpose import PURPOSE_GENERAL, normalize_purpose
 from src.services.key_scopes import (
     SCOPE_ADMIN,
@@ -102,6 +107,16 @@ def _check_primary_target(api_key: str, user: dict, target: dict) -> None:
         )
 
 
+def _with_spend_used(key: dict) -> dict:
+    """The key dict plus ``spend_used_usd`` for the current period.
+
+    Only a key with a dollar cap costs a lookup; others get None.
+    """
+    if key.get("spend_limit_usd") is None:
+        return {**key, "spend_used_usd": None}
+    return {**key, **key_spend_summary(key)}
+
+
 # API Key Management Endpoints
 @router.post("/user/api-keys", tags=["authentication"])
 async def create_user_api_key(
@@ -139,6 +154,22 @@ async def create_user_api_key(
 
             if request.max_requests is not None and request.max_requests <= 0:
                 raise HTTPException(status_code=400, detail="Max requests must be positive")
+
+            # Dollar spending cap: > 0 and <= the maximum; period daily/monthly/total.
+            try:
+                spend_limit_usd = validate_spend_limit(request.spend_limit_usd)
+                spend_limit_period = (
+                    validate_spend_period(request.spend_limit_period)
+                    if request.spend_limit_period is not None
+                    else None
+                )
+            except ValueError as ve:
+                raise HTTPException(status_code=400, detail=str(ve)) from ve
+            spend_kwargs = {}
+            if spend_limit_usd is not None:
+                spend_kwargs["spend_limit_usd"] = spend_limit_usd
+            if spend_limit_period is not None:
+                spend_kwargs["spend_limit_period"] = spend_limit_period
 
             # Key purpose: None/"general" or "validator" (no-logging mode,
             # src/services/key_purpose.py). Rejected before anything is created.
@@ -188,6 +219,7 @@ async def create_user_api_key(
                     ip_allowlist=request.ip_allowlist,
                     domain_referrers=request.domain_referrers,
                     **({"purpose": purpose} if purpose is not None else {}),
+                    **spend_kwargs,
                 )
 
                 # Add Phase 4 security logging and audit features
@@ -231,6 +263,9 @@ async def create_user_api_key(
                 "key_name": request.key_name,
                 "environment_tag": request.environment_tag,
                 "purpose": purpose or PURPOSE_GENERAL,
+                "spend_limit_usd": spend_limit_usd,
+                "spend_limit_period": spend_limit_period or "monthly",
+                "spend_used_usd": 0.0 if spend_limit_usd is not None else None,
                 "security_features": {
                     "ip_allowlist": request.ip_allowlist or [],
                     "domain_referrers": request.domain_referrers or [],
@@ -290,7 +325,7 @@ async def update_user_api_key_endpoint(
             return UpdateApiKeyResponse(
                 status="success",
                 message="API key rotated. Copy the new key now: it will not be shown again.",
-                updated_key=ApiKeyResponse(**rotated_key),
+                updated_key=ApiKeyResponse(**_with_spend_used(rotated_key)),
                 timestamp=datetime.now(UTC),
                 new_api_key=new_api_key,
             )
@@ -346,6 +381,16 @@ async def update_user_api_key_endpoint(
                     updates["purpose"] = normalize_purpose(request.purpose)
                 except ValueError as ve:
                     raise HTTPException(status_code=400, detail=str(ve)) from ve
+            try:
+                # An explicit null clears the cap; omitting the field leaves it.
+                if "spend_limit_usd" in request.model_fields_set:
+                    updates["spend_limit_usd"] = validate_spend_limit(request.spend_limit_usd)
+                if request.spend_limit_period is not None:
+                    updates["spend_limit_period"] = validate_spend_period(
+                        request.spend_limit_period
+                    )
+            except ValueError as ve:
+                raise HTTPException(status_code=400, detail=str(ve)) from ve
 
         if not updates:
             raise HTTPException(status_code=400, detail="No valid fields to update")
@@ -382,7 +427,7 @@ async def update_user_api_key_endpoint(
         return UpdateApiKeyResponse(
             status="success",
             message=message,
-            updated_key=ApiKeyResponse(**updated_key),
+            updated_key=ApiKeyResponse(**_with_spend_used(updated_key)),
             timestamp=datetime.now(UTC),
         )
 
@@ -404,7 +449,7 @@ async def list_user_api_keys(api_key: str = Depends(get_api_key)):
         # Add Phase 4 security status to each key
         enhanced_keys = []
         for key in keys:
-            key_with_security = key.copy()
+            key_with_security = _with_spend_used(key)
             key_with_security["security_status"] = {
                 "has_ip_restrictions": bool(
                     key.get("ip_allowlist") and len(key.get("ip_allowlist", [])) > 0
@@ -414,6 +459,7 @@ async def list_user_api_keys(api_key: str = Depends(get_api_key)):
                 ),
                 "has_expiration": bool(key.get("expiration_date")),
                 "has_usage_limits": bool(key.get("max_requests")),
+                "has_spend_limit": key.get("spend_limit_usd") is not None,
                 "last_used_tracking": True,
                 "audit_logging": True,
                 "phase4_enhanced": True,

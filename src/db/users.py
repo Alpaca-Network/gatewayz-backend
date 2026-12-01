@@ -12,6 +12,7 @@ from src.db.api_key_lookup import (
     find_legacy_user_row,
     key_label,
     new_key_storage_fields,
+    resolve_key_owner,
     resolve_user_id,
 )
 from src.db.api_keys import create_api_key, get_api_key_by_key
@@ -485,6 +486,10 @@ def _get_user_uncached(api_key: str) -> dict[str, Any] | None:
                     # KEY row, never the users row: purpose is per key. Absent
                     # column/NULL -> None -> general. See src/services/key_purpose.py.
                     user["key_purpose"] = key_data.get("purpose")
+                    # Per-key dollar cap (src/services/billing/key_spend_limit.py).
+                    # Absent column/NULL -> no cap, and no extra DB call per request.
+                    user["key_spend_limit_usd"] = key_data.get("spend_limit_usd")
+                    user["key_spend_limit_period"] = key_data.get("spend_limit_period")
                     user["api_key"] = api_key  # ensure api_key is always in user dict
                     _migrate_legacy_credit_balance(client, user)
                     return user
@@ -1170,10 +1175,16 @@ def deduct_credits(
         # api_keys_new by key_hash first, then (behind the fallback flag) the
         # legacy users.api_key column.
         with track_database_query(table="api_keys_new", operation="select"):
-            resolved_user_id = resolve_user_id(client, api_key)
+            resolved_user_id, resolved_key_id = resolve_key_owner(client, api_key)
 
         if resolved_user_id is None:
             raise ValueError("User with API key not found")
+
+        # The charging key's id goes on the ledger row: per-key spending caps
+        # (src/services/billing/key_spend_limit.py) sum api_usage rows by it.
+        # Same lookup as before, so no extra query.
+        if isinstance(resolved_key_id, int) and "api_key_id" not in (metadata or {}):
+            metadata = {**(metadata or {}), "api_key_id": resolved_key_id}
 
         with track_database_query(table="users", operation="select"):
             user_lookup = (

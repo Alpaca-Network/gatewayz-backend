@@ -332,11 +332,30 @@ Content-Type: application/json
   "environment_tag": "live",  # test, staging, live, development
   "expiration_days": 30,
   "max_requests": 1000000,
+  "spend_limit_usd": 20,
+  "spend_limit_period": "monthly",  # daily, monthly (default), total
   "scope_permissions": {"chat": ["*"]},
   "ip_allowlist": ["192.168.1.0/24"],
   "domain_referrers": ["myapp.com"]
 }
 ```
+
+`max_requests` is the key's request cap (a count of requests). `spend_limit_usd` is a
+separate dollar cap: once the key has been charged that much in the period, every paid
+inference route (`/v1/chat/completions`, `/v1/messages`, `/v1/completions`,
+`/v1/embeddings`, `/v1/audio/transcriptions`, paid `/v1/tools`) refuses it with
+HTTP 402 and code `key_spend_limit_reached` until the period resets or the limit is
+raised. Periods are UTC: `daily` from 00:00 today, `monthly` from 00:00 on the 1st,
+`total` for the key's lifetime. A request is also limited to what is left under the
+cap (its `max_tokens` is lowered if needed). Concurrent requests already running when
+the cap is reached still finish and are billed, so a key can end slightly above its cap.
+
+Change or clear the cap with `PUT /user/api-keys/{key_id}`: `{"spend_limit_usd": 50}`,
+`{"spend_limit_period": "daily"}`, or `{"spend_limit_usd": null}` to remove it. Key
+list/detail responses include `spend_limit_usd`, `spend_limit_period` and
+`spend_used_usd` (spend in the current period, only for capped keys). A key can read
+its own cap from `GET /user/balance` (`key_spend_limit_usd`, `key_spend_limit_period`,
+`key_spend_used_usd`).
 
 ### Response (Success)
 
