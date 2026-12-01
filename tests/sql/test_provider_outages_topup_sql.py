@@ -1,4 +1,4 @@
-"""Migration 20261201140000 against the real migrated schema (CI-only).
+"""Migration 20261201150000 against the real migrated schema (CI-only).
 
 - clear_provider_budget_events marks a provider's rows cleared and re-arms its alert;
 - record_provider_budget_event starts a new incident after a clear;

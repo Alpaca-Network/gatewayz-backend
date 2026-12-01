@@ -2,7 +2,7 @@
 
 Written by POST /v1/support/topup-request. The table is also that endpoint's rate-limit
 ledger: ``claim_provider_topup_request`` (migration
-20261201140000_provider_outages_topup_requests.sql) checks the limits and records the
+20261201150000_provider_outages_topup_requests.sql) checks the limits and records the
 ping in one transaction, under a per-user advisory lock, so the limits hold across
 replicas and restarts. No message text is stored.
 """

@@ -47,7 +47,7 @@ PROVIDER_BUDGET_EVENTS_COLUMNS = frozenset(
         "last_seen_at",
         "occurrences",
         "sample_model",
-        # Added by 20261201140000_provider_outages_topup_requests.sql (admin clear).
+        # Added by 20261201150000_provider_outages_topup_requests.sql (admin clear).
         "cleared_at",
     }
 )
