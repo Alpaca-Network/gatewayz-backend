@@ -6,6 +6,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+# Default for GITHUB_TOKEN; the job below widens only what it needs.
+permissions:
+  contents: read
+
 jobs:
   reviewdog:
     name: ReviewDog - Inline Linting Comments
