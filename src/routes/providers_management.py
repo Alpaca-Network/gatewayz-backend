@@ -56,6 +56,7 @@ def _reject_disallowed_upstream(row: dict, fields: set[str] | None = None) -> No
             },
         )
 
+
 router = APIRouter(
     prefix="/providers",
     tags=["Providers Management"],
