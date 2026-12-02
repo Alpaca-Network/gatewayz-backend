@@ -120,7 +120,6 @@ def create_user_with_credits(
                 "chat": ["*"],
                 "models": ["*"],
                 "images": ["*"],
-                "admin": ["*"],
                 "analytics": ["*"],
             },
         }
@@ -196,7 +195,6 @@ def create_user_with_credits(
                     "chat": ["*"],
                     "models": ["*"],
                     "images": ["*"],
-                    "admin": ["*"],
                     "analytics": ["*"],
                 },
             },

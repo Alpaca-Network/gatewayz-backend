@@ -146,7 +146,6 @@ def create_admin_user(
                 "chat": ["*"],
                 "models": ["*"],
                 "images": ["*"],
-                "admin": ["*"],
             },
         }
 

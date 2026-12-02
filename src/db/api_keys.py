@@ -20,7 +20,7 @@ from src.db.plans import check_plan_entitlements
 from src.db.postgrest_schema import is_schema_cache_error
 from src.db.rate_limit_defaults import default_rate_limit_config
 from src.services.billing.key_spend_limit import key_cap
-from src.services.key_scopes import inference_only_scopes
+from src.services.key_scopes import inference_only_scopes, without_retired_scopes
 from src.utils.api_key_lookup import mask_api_key_for_logging
 from src.utils.db_safety import DatabaseResultError, safe_get_first
 from src.utils.security_validators import sanitize_for_logging
@@ -187,6 +187,7 @@ def create_api_key(
         # and admin access need explicit scopes (src/services/key_scopes.py).
         if scope_permissions is None:
             scope_permissions = inference_only_scopes()
+        scope_permissions = without_retired_scopes(scope_permissions)
 
         # Create the API key record with new fields
         # Set up trial for new users (if this is their first key)
@@ -783,6 +784,11 @@ def update_api_key(api_key: str, user_id: int, updates: dict[str, Any]) -> bool:
         for field, value in updates.items():
             if field in allowed_fields:
                 update_data[field] = value
+
+        if "scope_permissions" in update_data:
+            update_data["scope_permissions"] = without_retired_scopes(
+                update_data["scope_permissions"]
+            )
 
         # Special handling for key_name uniqueness
         if "key_name" in update_data:

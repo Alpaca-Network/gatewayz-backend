@@ -8,7 +8,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_SCOPE_PERMISSIONS = {"read": ["*"], "write": ["*"], "admin": ["*"]}
+DEFAULT_SCOPE_PERMISSIONS = {"read": ["*"], "write": ["*"]}
 
 
 def ensure_scope_permissions_table(table_name: str) -> int:
