@@ -561,6 +561,7 @@ def create_app() -> FastAPI:
         ("admin_status", "Admin Status"),  # Unified status: jobs + integrations + secrets presence
         # Spend guard: provider spend reconciliation + unbacked-usage accounts.
         ("admin_spend_guard", "Admin Spend Guard"),
+        ("admin_abuse_guard", "Admin Key Abuse Guard"),  # temporary key blocks
         # Provider accounts out of credit: list + clear after a top-up.
         ("admin_provider_outages", "Admin Provider Outages"),
         (

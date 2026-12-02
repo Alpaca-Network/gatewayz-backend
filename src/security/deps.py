@@ -17,6 +17,7 @@ from src.security.security import (
     audit_logger,
     validate_api_key_security,
 )
+from src.services.abuse_guard.enforcement import enforce_key_not_blocked
 from src.services.job_usage import job_lease_of
 from src.services.key_purpose import bind_request_key_purpose, is_validator_key
 from src.services.key_scopes import SCOPE_ADMIN, has_admin_credential
@@ -263,6 +264,8 @@ async def get_api_key(
 
         # Log successful authentication
         user = await asyncio.to_thread(get_user, api_key)
+        # Temporarily blocked key (key abuse guard): 429 on inference routes.
+        await enforce_key_not_blocked(user, request)
         # Validator (no-logging) mode is decided here, once, for the rest of
         # the request -- leaf persistence functions read it from the context.
         bind_request_key_purpose(user)
@@ -294,6 +297,8 @@ async def get_api_key(
 
         raise ceiling_http_exception(error_message) from e
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Unexpected error validating API key: {e}")
         raise HTTPException(status_code=500, detail="Internal authentication error") from e
