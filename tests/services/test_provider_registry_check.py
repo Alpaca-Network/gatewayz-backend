@@ -12,8 +12,9 @@ from fastapi.testclient import TestClient
 
 from src.main import app
 from src.security.deps import require_admin_or_env_key
-from src.services.spend_guard import alerts, runner
-from src.services.spend_guard import provider_registry_check as check
+from src.services.spend_guard import alerts, provider_registry_check, runner
+
+check = provider_registry_check
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
 UPDATED_AT = "2026-12-02T12:00:00+00:00"
