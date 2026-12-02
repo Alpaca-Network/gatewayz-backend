@@ -120,6 +120,7 @@ python src/main.py  # or uvicorn src.main:app --reload
 2. Register in `src/services/providers.py`
 3. Add pricing to pricing config
 4. Add mappings to `src/services/model_transformations.py`
+5. Add the provider's API host(s) and key env var to `UPSTREAM_ALLOWLIST` in `src/security/upstream_guard.py`. A provider key is only sent to hosts listed there for its slug; the `providers` table cannot widen it.
 
 **DB Changes**: Create migration in `supabase/migrations/`, apply via CLI, update `src/db/` module
 

@@ -539,6 +539,7 @@ def test_run_once_is_not_ok_when_unverifiable_only_and_reports_errors(cfg):
     with (
         patch.object(runner, "run_provider_reconciliation", side_effect=RuntimeError("x")),
         patch.object(runner, "run_account_checks", return_value=([], {})),
+        patch.object(runner, "run_registry_check", return_value={"active_violations": 0}),
     ):
         summary = runner.run_spend_guard_once(NOW)
     assert summary["ok"] is False

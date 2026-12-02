@@ -312,6 +312,12 @@ def run_account_checks(now: datetime) -> tuple[list[AccountFinding], dict[str, i
     return findings, counts
 
 
+def run_registry_check(now: datetime) -> dict[str, Any]:
+    from src.services.spend_guard.provider_registry_check import run_provider_registry_check
+
+    return run_provider_registry_check(now)
+
+
 def emergency_stop_snapshot() -> list[str]:
     from src.services.spend_guard import emergency_stop
 
@@ -340,6 +346,13 @@ def run_spend_guard_once(now: datetime | None = None) -> dict[str, Any]:
         logger.error("Spend guard: account checks failed: %s", type(e).__name__)
         summary["errors"].append(f"accounts: {type(e).__name__}")
 
+    try:
+        registry = run_registry_check(now)
+        summary["provider_registry_violations"] = registry["active_violations"]
+    except Exception as e:  # noqa: BLE001
+        logger.error("Spend guard: provider registry check failed: %s", type(e).__name__)
+        summary["errors"].append(f"provider_registry: {type(e).__name__}")
+
     statuses = summary["providers"].values()
     summary["provider_alerts"] = sum(1 for s in statuses if s == FINDING_ALERT)
     summary["provider_errors"] = sum(1 for s in statuses if s == FINDING_ERROR)
@@ -353,6 +366,7 @@ def run_spend_guard_once(now: datetime | None = None) -> dict[str, Any]:
         and summary["provider_errors"] == 0
         and summary.get("accounts_over_unbacked", 0) == 0
         and summary.get("accounts_with_unbilled", 0) == 0
+        and summary.get("provider_registry_violations", 0) == 0
     )
     logger.info(
         "Spend guard run: providers ok=%s alert=%s error=%s unverifiable=%s; "

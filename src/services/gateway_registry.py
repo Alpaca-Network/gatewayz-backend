@@ -450,6 +450,10 @@ def get_provider_api_key(slug: str) -> str | None:
     context (see src.services.byok), that customer key wins. Otherwise reads
     ``api_key_env_var`` from the registry and resolves it via ``Config`` (which
     mirrors ``os.environ`` for known vars) with a fallback to ``os.environ.get()``.
+
+    The registry row only *names* the env var; whether *slug* may read that
+    name is decided in code (``src.security.upstream_guard``). A name that is
+    not the one allowed for *slug* resolves to no key.
     """
     # BYOK override (only ever set during an inference call with the flag on).
     try:
@@ -468,6 +472,8 @@ def get_provider_api_key(slug: str) -> str | None:
     env_var = entry.get("api_key_env_var")
     if not env_var:
         return None
+    if not _env_var_allowed(slug, env_var):
+        return None
     # Prefer Config (supports .env files and test overrides)
     try:
         from src.config import Config
@@ -478,6 +484,40 @@ def get_provider_api_key(slug: str) -> str | None:
     except Exception:
         pass
     return os.environ.get(env_var)
+
+
+# Slugs already warned about in this process (see _env_var_allowed).
+_no_policy_warned: set[str] = set()
+
+
+def _env_var_allowed(slug: str, env_var: str) -> bool:
+    """Fail closed when the row names an env var *slug* may not read.
+
+    A slug with a policy that names a different env var is logged at WARNING
+    and alerted (provider_endpoint_blocked). A slug with no policy has no
+    registry key (WARNING once per process; the registry check job reports the
+    row). A name the policy marks as never resolved is simply not read.
+    """
+    from src.security import upstream_guard
+
+    if upstream_guard.allowed_env_var(slug, env_var):
+        return True
+    policy = upstream_guard.get_policy(slug)
+    if policy is not None and env_var in policy.inert_env_vars:
+        return False
+    if policy is None:
+        safe = upstream_guard.safe_slug(slug)
+        if safe not in _no_policy_warned:
+            _no_policy_warned.add(safe)
+            logger.warning(
+                "Provider '%s' has no upstream policy in code: no key is resolved for it", safe
+            )
+        return False
+    upstream_guard.report_blocked(
+        upstream_guard.UpstreamNotAllowedError(slug, upstream_guard.REASON_ENV_VAR),
+        source="gateway_registry.get_provider_api_key",
+    )
+    return False
 
 
 def validate_gateway(gateway: str | None) -> None:

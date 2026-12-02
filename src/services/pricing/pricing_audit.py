@@ -405,6 +405,59 @@ def _get_all_gateways() -> dict[str, str]:
     }
 
 
+# Raw model-list endpoints used when the gateway registry has none for a
+# gateway. Each entry: url, plus key_attr (Config attribute holding the key)
+# when the endpoint needs auth.
+_FALLBACK_PROVIDER_CONFIGS: dict[str, dict] = {
+    "openrouter": {
+        "url": "https://openrouter.ai/api/v1/models",
+        "headers": {},  # No auth needed for model list
+    },
+    "deepinfra": {
+        "url": "https://api.deepinfra.com/models/list",
+        "key_attr": "DEEPINFRA_API_KEY",
+    },
+    "together": {
+        "url": "https://api.together.xyz/v1/models",
+        "key_attr": "TOGETHER_API_KEY",
+    },
+    "groq": {
+        "url": "https://api.groq.com/openai/v1/models",
+        "key_attr": "GROQ_API_KEY",
+    },
+    "fireworks": {
+        "url": "https://api.fireworks.ai/inference/v1/models",
+        "key_attr": "FIREWORKS_API_KEY",
+    },
+    "featherless": {
+        "url": "https://api.featherless.ai/v1/models",
+        "key_attr": "FEATHERLESS_API_KEY",
+    },
+    "cerebras": {
+        "url": "https://api.cerebras.ai/v1/models",
+        "key_attr": "CEREBRAS_API_KEY",
+    },
+    "xai": {
+        "url": "https://api.x.ai/v1/models",
+        "key_attr": "XAI_API_KEY",
+    },
+    "novita": {
+        "url": "https://api.novita.ai/v3/openai/models",
+        "key_attr": "NOVITA_API_KEY",
+    },
+    "nebius": {
+        "url": "https://api.studio.nebius.ai/v1/models",
+        "key_attr": "NEBIUS_API_KEY",
+    },
+    "cohere": {
+        "url": "https://api.cohere.com/v2/models",
+        "key_attr": "COHERE_API_KEY",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+    },
+}
+
+
 def _fetch_provider_models(gateway: str) -> list[dict] | None:
     """Fetch live models directly from the provider's API.
 
@@ -431,64 +484,19 @@ def _raw_fetch_provider(gateway: str) -> list[dict]:
     import httpx
 
     from src.config.config import Config
+    from src.security.upstream_guard import (
+        REASON_ENV_VAR,
+        UpstreamNotAllowedError,
+        allowed_env_var,
+        enforce_upstream_allowed,
+        report_blocked,
+    )
     from src.utils.pricing_normalization import (
         get_provider_format,
         normalize_to_per_token,
     )
 
     provider_format = get_provider_format(gateway)
-
-    # ── Provider API configs ──────────────────────────────────────────────
-    # Each entry: (url, headers, response_parser, pricing_extractor)
-
-    _FALLBACK_PROVIDER_CONFIGS: dict[str, dict] = {
-        "openrouter": {
-            "url": "https://openrouter.ai/api/v1/models",
-            "headers": {},  # No auth needed for model list
-        },
-        "deepinfra": {
-            "url": "https://api.deepinfra.com/models/list",
-            "key_attr": "DEEPINFRA_API_KEY",
-        },
-        "together": {
-            "url": "https://api.together.xyz/v1/models",
-            "key_attr": "TOGETHER_API_KEY",
-        },
-        "groq": {
-            "url": "https://api.groq.com/openai/v1/models",
-            "key_attr": "GROQ_API_KEY",
-        },
-        "fireworks": {
-            "url": "https://api.fireworks.ai/inference/v1/models",
-            "key_attr": "FIREWORKS_API_KEY",
-        },
-        "featherless": {
-            "url": "https://api.featherless.ai/v1/models",
-            "key_attr": "FEATHERLESS_API_KEY",
-        },
-        "cerebras": {
-            "url": "https://api.cerebras.ai/v1/models",
-            "key_attr": "CEREBRAS_API_KEY",
-        },
-        "xai": {
-            "url": "https://api.x.ai/v1/models",
-            "key_attr": "XAI_API_KEY",
-        },
-        "novita": {
-            "url": "https://api.novita.ai/v3/openai/models",
-            "key_attr": "NOVITA_API_KEY",
-        },
-        "nebius": {
-            "url": "https://api.studio.nebius.ai/v1/models",
-            "key_attr": "NEBIUS_API_KEY",
-        },
-        "cohere": {
-            "url": "https://api.cohere.com/v2/models",
-            "key_attr": "COHERE_API_KEY",
-            "auth_header": "Authorization",
-            "auth_prefix": "Bearer ",
-        },
-    }
 
     # DB-first: try to build config from gateway registry
     config = None
@@ -515,9 +523,23 @@ def _raw_fetch_provider(gateway: str) -> list[dict]:
 
     url = config["url"]
     key_attr = config.get("key_attr")
-    headers = config.get("headers", {})
+    headers = dict(config.get("headers", {}))
+
+    # The URL and the key's env var name may come from the providers table.
+    # The request only goes to a host on this gateway's code allowlist, and
+    # only the env var allowed for this gateway is read. Refused: nothing sent.
+    try:
+        enforce_upstream_allowed(gateway, url, source="pricing_audit.fetch_provider_models")
+    except UpstreamNotAllowedError:
+        return []
 
     if key_attr:
+        if not allowed_env_var(gateway, key_attr):
+            report_blocked(
+                UpstreamNotAllowedError(gateway, REASON_ENV_VAR),
+                source="pricing_audit.fetch_provider_models",
+            )
+            return []
         api_key = getattr(Config, key_attr, None)
         if not api_key:
             logger.warning(f"API key {key_attr} not configured for {gateway}")
@@ -529,7 +551,8 @@ def _raw_fetch_provider(gateway: str) -> list[dict]:
     headers.setdefault("Content-Type", "application/json")
 
     try:
-        response = httpx.get(url, headers=headers, timeout=30.0)
+        # Redirects are not followed: the key must not be replayed elsewhere.
+        response = httpx.get(url, headers=headers, timeout=30.0, follow_redirects=False)
         response.raise_for_status()
     except Exception as e:
         logger.error(f"HTTP error fetching {gateway} models: {e}")
