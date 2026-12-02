@@ -24,6 +24,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Reques
 from pydantic import BaseModel, Field
 
 from src.config import Config
+from src.routes.admin_abuse_guard import active_blocks_summary as _key_blocks_summary
 from src.security.deps import require_admin_or_env_key
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,7 @@ async def get_spend_guard(
             "unverifiable_providers": unverifiable,
             "accounts": accounts,
             "provider_stops": stops,
+            "key_blocks": await asyncio.to_thread(_key_blocks_summary),
             "this_replica": {
                 **get_spend_guard_status(),
                 "emergency_stop": emergency_stop.snapshot(),

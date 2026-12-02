@@ -1883,6 +1883,9 @@ def start_spend_guard_scheduler():
                 coalesce=True,
                 next_run_time=datetime.now(UTC) + timedelta(minutes=1),
             )
+        from src.services.abuse_guard.runner import register_job as register_abuse_guard_job
+
+        register_abuse_guard_job(_spend_guard_scheduler)  # key abuse guard, every 5 min
         _spend_guard_scheduler.start()
         logger.info("✅ Spend guard scheduler started")
     except Exception as e:

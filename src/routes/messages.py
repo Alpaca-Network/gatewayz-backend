@@ -43,6 +43,7 @@ from src.schemas.proxy import ProxyRequest
 from src.security.deps import get_optional_api_key_strict
 from src.security.identity import get_request_identity
 from src.security.security import ApiKeyLookupUnavailable, validate_api_key_security
+from src.services.abuse_guard.enforcement import enforce_api_key_not_blocked
 from src.services.anthropic_messages.errors import anthropic_error, to_anthropic_error
 from src.services.anthropic_messages.stream import relay_passthrough_stream, translate_stream
 from src.services.anthropic_messages.tokens import (
@@ -238,6 +239,8 @@ async def create_message(
         ANTHROPIC_AUTH_TOKEN=<gatewayz key>
     """
     resolved_key = _resolve_checked_api_key(request, api_key)
+    # x-api-key is not seen by the Bearer dependency, which gates blocked keys.
+    await enforce_api_key_not_blocked(None if api_key else resolved_key, request)
     # Ids from Claude Code's model picker: claude-code/<catalog id>.
     req.model = strip_claude_code_prefix(req.model)
 
@@ -407,6 +410,8 @@ async def count_message_tokens(
     Requires a key, so it cannot be used as a free anonymous service.
     """
     resolved_key = _resolve_checked_api_key(request, api_key)
+    # x-api-key is not seen by the Bearer dependency, which gates blocked keys.
+    await enforce_api_key_not_blocked(None if api_key else resolved_key, request)
     if not resolved_key:
         raise anthropic_error(401, "authentication_error", "An API key is required")
     return {"input_tokens": estimate_input_tokens(body)}
