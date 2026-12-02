@@ -49,12 +49,13 @@ def create_secure_api_key(
         if expiration_days:
             expiration_date = (datetime.now(UTC) + timedelta(days=expiration_days)).isoformat()
 
-        # Set default permissions if none provided
-        if scope_permissions is None:
-            # Inference-only by default, as in create_api_key.
-            from src.services.key_scopes import inference_only_scopes
+        # Inference-only by default, as in create_api_key; the retired "admin"
+        # entry is never stored.
+        from src.services.key_scopes import inference_only_scopes, without_retired_scopes
 
+        if scope_permissions is None:
             scope_permissions = inference_only_scopes()
+        scope_permissions = without_retired_scopes(scope_permissions)
 
         # Create the API key record with enhanced security fields
         result = (

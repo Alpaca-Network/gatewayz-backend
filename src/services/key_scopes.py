@@ -14,10 +14,13 @@ and reach admin routes only with the explicit ``admin_api`` scope (and then
 only on an elevated account). New keys are created inference-only.
 
 The privileged scope names are deliberately new. Keys created before this
-change carry ``{"read": ["*"], "write": ["*"], "admin": ["*"]}`` (or ``{}``),
-and those wildcards no longer grant key management or admin access: an old
+change carried ``{"read": ["*"], "write": ["*"], "admin": ["*"]}`` (or ``{}``),
+and those wildcards do not grant key management or admin access: an old
 key keeps working for inference, but cannot manage keys or reach admin routes
 unless it is the account's primary key or is granted a new scope explicitly.
+The old ``admin`` entry is retired: it is removed from stored keys
+(20261202131500_remove_retired_admin_scope.sql) and never written again
+(``without_retired_scopes``).
 """
 
 from __future__ import annotations
@@ -30,12 +33,25 @@ SCOPE_ADMIN = "admin_api"
 
 PRIVILEGED_SCOPES = (SCOPE_KEY_MANAGEMENT, SCOPE_ADMIN)
 
+# Retired name from the old default scopes. It grants nothing and is no longer
+# stored: see without_retired_scopes. Not to be confused with SCOPE_ADMIN.
+RETIRED_ADMIN_SCOPE = "admin"
+
 TEMP_SESSION_PREFIX = "gw_temp_"
 
 
 def inference_only_scopes() -> dict[str, list[str]]:
     """Default scopes for a new key (a fresh dict each call)."""
     return {SCOPE_INFERENCE: ["*"]}
+
+
+def without_retired_scopes(scope_permissions: Any) -> Any:
+    """``scope_permissions`` as it should be stored: without the retired
+    top-level ``admin`` entry. Every other entry, ``admin_api`` included, is
+    kept as given; a value that is not a dict is returned unchanged."""
+    if isinstance(scope_permissions, dict) and RETIRED_ADMIN_SCOPE in scope_permissions:
+        return {k: v for k, v in scope_permissions.items() if k != RETIRED_ADMIN_SCOPE}
+    return scope_permissions
 
 
 def has_scope(scope_permissions: Any, scope: str) -> bool:

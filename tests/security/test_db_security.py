@@ -304,7 +304,8 @@ class TestCreateSecureAPIKey:
         # We need the FIRST call which is for api_keys_new
         insert_calls = table_mock.insert.call_args_list
         api_keys_insert = insert_calls[0][0][0]  # First call, first positional arg
-        assert api_keys_insert["scope_permissions"] == custom_perms
+        # ...without the retired top-level "admin" entry, which is never stored.
+        assert api_keys_insert["scope_permissions"] == {"read": ["models", "usage"], "write": []}
 
 
 # ============================================================

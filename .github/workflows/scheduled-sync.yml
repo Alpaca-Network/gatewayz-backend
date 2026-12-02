@@ -23,7 +23,7 @@ on:
 env:
   # Use direct Railway URL to bypass Cloudflare timeout (524 error)
   # Cloudflare has ~100s timeout, but sync takes 2-5 minutes
-  API_URL: ${{ secrets.RAILWAY_API_URL || secrets.API_URL || 'https://api.gatewayz.ai' }}
+  API_URL: ${{ secrets.RAILWAY_API_URL || 'https://api.gatewayz.ai' }}
   ADMIN_KEY: ${{ secrets.ADMIN_API_KEY }}
 
 # Least privilege for GITHUB_TOKEN: this workflow only reads the repo.
@@ -237,9 +237,3 @@ jobs:
         run: |
           echo "❌ Scheduled sync failed!"
           echo "Check workflow logs: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-
-          # Optional: Add Slack/Discord/Email notification here
-          # Example for Slack:
-          # curl -X POST "${{ secrets.SLACK_WEBHOOK }}" \
-          #   -H "Content-Type: application/json" \
-          #   -d '{"text":"🚨 Gatewayz sync failed! Check GitHub Actions."}'
