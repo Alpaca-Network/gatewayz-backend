@@ -100,6 +100,7 @@ def _evict_async_clients(prefix: str):
 def _get_http_client(
     timeout: httpx.Timeout = DEFAULT_TIMEOUT,
     limits: httpx.Limits = DEFAULT_LIMITS,
+    follow_redirects: bool = True,
 ) -> httpx.Client:
     """Create an HTTP client with connection pooling and keepalive.
 
@@ -111,7 +112,7 @@ def _get_http_client(
         timeout=timeout,
         limits=limits,
         http2=False,  # Disable HTTP/2 to prevent stale connection issues
-        follow_redirects=True,
+        follow_redirects=follow_redirects,
     )
 
 
@@ -147,6 +148,7 @@ def get_pooled_client(
     api_key: str,
     default_headers: dict[str, str] | None = None,
     timeout: httpx.Timeout | None = None,
+    follow_redirects: bool = True,
 ) -> OpenAI:
     """
     Get or create a pooled OpenAI client for a specific provider.
@@ -157,12 +159,17 @@ def get_pooled_client(
         api_key: API key for authentication
         default_headers: Optional headers to include in all requests
         timeout: Optional custom timeout configuration
+        follow_redirects: False for clients whose base URL is registry-driven,
+            so the key is never replayed to wherever a response points
 
     Returns:
         OpenAI client with connection pooling enabled
     """
     prefix = _pool_prefix(provider, base_url)
     cache_key = _cache_key(provider, base_url, api_key)
+    if not follow_redirects:
+        # Never hand back a redirect-following client built for the same triple.
+        cache_key += "::no-redirect"
 
     with _pool_lock:
         # Check if client exists and mark as recently used
@@ -189,6 +196,7 @@ def get_pooled_client(
         http_client = _get_http_client(
             timeout=timeout or DEFAULT_TIMEOUT,
             limits=DEFAULT_LIMITS,
+            **({} if follow_redirects else {"follow_redirects": False}),
         )
 
         client = OpenAI(
@@ -342,22 +350,42 @@ def get_provider_pooled_client(slug: str) -> OpenAI:
     if not entry:
         raise ValueError(f"Provider '{slug}' not found in gateway registry")
 
+    from src.security import upstream_guard
+
     api_key = get_provider_api_key(slug)
     if not api_key:
         raise ValueError(f"{slug} API key not configured (env var: {entry.get('api_key_env_var')})")
     env_var = entry.get("api_key_env_var")
-    platform_key = (getattr(Config, env_var, None) or os.environ.get(env_var)) if env_var else None
+    # Only the env var the code allowlist names for this slug is ever read.
+    platform_key = (
+        (getattr(Config, env_var, None) or os.environ.get(env_var))
+        if env_var and upstream_guard.allowed_env_var(slug, env_var)
+        else None
+    )
     _ensure_platform_key_allowed(slug, api_key, platform_key)
 
     base_url = entry.get("base_url")
     if not base_url:
         raise ValueError(f"No base_url configured for provider '{slug}'")
 
+    # The base URL comes from the providers table: the key only goes to a host
+    # on this slug's code allowlist (https, no userinfo, default port, and only
+    # the URL template names allowed for the slug). Raises
+    # UpstreamNotAllowedError (a ValueError) and alerts; no client is built.
+    source = "connection_pool.get_provider_pooled_client"
+    upstream_guard.enforce_upstream_allowed(slug, base_url, source=source)
+
     # Resolve templated URLs (e.g. Cloudflare {CLOUDFLARE_ACCOUNT_ID})
     import re as _re
 
     placeholders = _re.findall(r"\{(\w+)\}", base_url)
     for placeholder in placeholders:
+        if not upstream_guard.allowed_url_placeholder(slug, placeholder):
+            blocked = upstream_guard.UpstreamNotAllowedError(
+                slug, upstream_guard.REASON_PLACEHOLDER, upstream_guard.hostname_for_log(base_url)
+            )
+            upstream_guard.report_blocked(blocked, source=source)
+            raise blocked
         value = getattr(Config, placeholder, None) or os.environ.get(placeholder)
         if not value:
             raise ValueError(
@@ -365,6 +393,9 @@ def get_provider_pooled_client(slug: str) -> OpenAI:
                 f"is not configured in Config or environment"
             )
         base_url = base_url.replace(f"{{{placeholder}}}", value)
+    if placeholders:
+        # Re-check the final URL: a substituted value must not move the host.
+        upstream_guard.enforce_upstream_allowed(slug, base_url, source=source)
 
     # Resolve timeout
     timeout = None
@@ -381,9 +412,18 @@ def get_provider_pooled_client(slug: str) -> OpenAI:
     raw_headers = entry.get("default_headers") or {}
     headers = {}
     for key, value in raw_headers.items():
-        # Resolve sentinel placeholders (e.g. __OPENROUTER_SITE_URL__)
+        # Resolve sentinel placeholders (e.g. __OPENROUTER_SITE_URL__). Only the
+        # non-secret config names allowed for this slug are substituted.
         if isinstance(value, str) and value.startswith("__") and value.endswith("__"):
             attr_name = value.strip("_")
+            if not upstream_guard.allowed_header_config_ref(slug, attr_name):
+                blocked = upstream_guard.UpstreamNotAllowedError(
+                    slug,
+                    upstream_guard.REASON_HEADER_REF,
+                    upstream_guard.hostname_for_log(base_url),
+                )
+                upstream_guard.report_blocked(blocked, source=source)
+                raise blocked
             headers[key] = getattr(Config, attr_name, "") or ""
         else:
             headers[key] = value
@@ -394,6 +434,7 @@ def get_provider_pooled_client(slug: str) -> OpenAI:
         api_key=api_key,
         default_headers=headers if headers else None,
         timeout=timeout,
+        follow_redirects=False,
     )
 
 

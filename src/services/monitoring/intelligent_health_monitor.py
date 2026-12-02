@@ -32,6 +32,7 @@ import httpx
 # NOTE: no __all__ here — src/services/intelligent_health_monitor.py is a
 # back-compat alias that does `import *`, which a restrictive __all__ would gut.
 from src.db.model_health import UNMEASURED_STATUS_VALUES, is_unmeasured_status  # noqa: F401
+from src.security.upstream_guard import UpstreamNotAllowedError, enforce_upstream_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,22 @@ _OUTPUT_BUDGET_EXHAUSTED_PATTERNS = (
     "max_tokens or model output limit was reached",
     "please try again with higher max_tokens",
 )
+
+
+# Chat endpoints used when the gateway registry has none for a gateway.
+_FALLBACK_CHAT_ENDPOINTS: dict[str, str | None] = {
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "featherless": "https://api.featherless.ai/v1/chat/completions",
+    "deepinfra": "https://api.deepinfra.com/v1/openai/chat/completions",
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "fireworks": "https://api.fireworks.ai/inference/v1/chat/completions",
+    "together": "https://api.together.xyz/v1/chat/completions",
+    "xai": "https://api.x.ai/v1/chat/completions",
+    "novita": "https://api.novita.ai/v3/openai/chat/completions",
+    "cerebras": "https://api.cerebras.ai/v1/chat/completions",
+    "huggingface": None,  # Different per model
+    "portkey": "https://api.portkey.ai/v1/chat/completions",
+}
 
 
 def _has_credential(headers: dict[str, str]) -> bool:
@@ -746,11 +763,24 @@ class IntelligentHealthMonitor:
                 # (nothing is recorded) and say so once per gateway.
                 self._warn_missing_credential(gateway)
                 return None
+
+            # The endpoint may come from the providers table: the key only goes
+            # to a host on this gateway's code allowlist. Refused: nothing is
+            # sent and nothing is recorded for the model (the guard logs and
+            # alerts).
+            try:
+                enforce_upstream_allowed(
+                    gateway, endpoint_url, source="intelligent_health_monitor.probe"
+                )
+            except UpstreamNotAllowedError:
+                return None
+
             headers["Content-Type"] = "application/json"
             headers["User-Agent"] = "GatewayzHealthMonitor/2.0"
 
-            # Perform the request
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            # Perform the request. Redirects are not followed: the key must not
+            # be replayed to wherever a response points.
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 response = await client.post(endpoint_url, headers=headers, json=test_payload)
 
                 response_time_ms = (time.time() - start_time) * 1000
@@ -871,20 +901,7 @@ class IntelligentHealthMonitor:
             logger.debug("Could not derive endpoint for %s from registry: %s", gateway, e)
 
         # Fallback to hardcoded endpoints
-        _fallback_endpoints = {
-            "openrouter": "https://openrouter.ai/api/v1/chat/completions",
-            "featherless": "https://api.featherless.ai/v1/chat/completions",
-            "deepinfra": "https://api.deepinfra.com/v1/openai/chat/completions",
-            "groq": "https://api.groq.com/openai/v1/chat/completions",
-            "fireworks": "https://api.fireworks.ai/inference/v1/chat/completions",
-            "together": "https://api.together.xyz/v1/chat/completions",
-            "xai": "https://api.x.ai/v1/chat/completions",
-            "novita": "https://api.novita.ai/v3/openai/chat/completions",
-            "cerebras": "https://api.cerebras.ai/v1/chat/completions",
-            "huggingface": None,  # Different per model
-            "portkey": "https://api.portkey.ai/v1/chat/completions",
-        }
-        return _fallback_endpoints.get(gateway)
+        return _FALLBACK_CHAT_ENDPOINTS.get(gateway)
 
     async def _get_auth_headers(self, gateway: str) -> dict[str, str]:
         """Get authentication headers for a gateway (DB-driven, with fallback)."""

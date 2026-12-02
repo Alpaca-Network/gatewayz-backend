@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from src.config import Config
+from src.security.upstream_guard import UpstreamNotAllowedError, enforce_upstream_allowed
 from src.services.model_catalog_cache import get_cached_gateway_catalog, get_gateway_cache_metadata
 from src.services.prometheus_metrics import (
     record_auto_fix_attempt,
@@ -292,14 +293,24 @@ async def test_gateway_endpoint(gateway_name: str, config: dict[str, Any]) -> tu
         if not config["api_key"]:
             return False, f"API key not configured ({config['api_key_env']})", 0
 
+        # The URL may come from the providers table: the key only goes to a
+        # host on this provider's code allowlist. Refused: nothing is sent.
+        try:
+            enforce_upstream_allowed(
+                gateway_name, url, source="gateway_health_service.test_gateway_endpoint"
+            )
+        except UpstreamNotAllowedError as blocked:
+            return False, f"Endpoint not allowed for this provider ({blocked.reason})", 0
+
         headers = build_headers(config)
 
         # Google uses API key as query parameter
         if config.get("header_type") == "google":
             url = f"{url}?key={config['api_key']}"
 
-        # Make async HTTP request with timeout
-        async with httpx.AsyncClient() as client:
+        # Make async HTTP request with timeout. Redirects are not followed: the
+        # key must not be replayed to wherever a response points.
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             response = await client.get(url, headers=headers, timeout=30.0)
 
         if response.status_code != 200:

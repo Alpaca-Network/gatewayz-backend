@@ -30,8 +30,31 @@ from src.schemas.providers import (
     ProviderUpdate,
 )
 from src.security.deps import require_admin_or_env_key
+from src.security.upstream_guard import check_provider_row
 
 logger = logging.getLogger(__name__)
+
+# Columns that decide where a provider key is sent and which env var holds it.
+_GUARDED_COLUMNS = {"base_url", "api_key_env_var", "metadata"}
+
+
+def _reject_disallowed_upstream(row: dict, fields: set[str] | None = None) -> None:
+    """HTTP 422 unless the row's key-bearing URLs and env var pass the code
+    allowlist for its slug (src/security/upstream_guard.py)."""
+    violations = check_provider_row(row, fields=fields)
+    if violations:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            # The API error envelope ("error" key is passed through as-is).
+            detail={
+                "error": {
+                    "type": "provider_upstream_not_allowed",
+                    "code": "provider_upstream_not_allowed",
+                    "message": "Provider URL or API key env var is not allowed for this slug",
+                    "violations": [v.to_dict() for v in violations],
+                }
+            },
+        )
 
 router = APIRouter(
     prefix="/providers",
@@ -242,6 +265,8 @@ async def create_provider_endpoint(provider: ProviderCreate):
                 detail=f"Provider with slug '{provider.slug}' already exists",
             )
 
+        _reject_disallowed_upstream(provider.model_dump())
+
         created_provider = create_provider(provider.model_dump())
         if not created_provider:
             raise HTTPException(
@@ -284,6 +309,13 @@ async def update_provider_endpoint(provider_id: int, provider: ProviderUpdate):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="No fields to update"
             )
+
+        # Validate the row as it would be after this update. A slug change
+        # re-checks every guarded column; otherwise only the ones being written.
+        if "slug" in update_data or _GUARDED_COLUMNS & update_data.keys():
+            merged = {**existing, **update_data}
+            changed = None if "slug" in update_data else _GUARDED_COLUMNS & update_data.keys()
+            _reject_disallowed_upstream(merged, fields=changed)
 
         updated_provider = update_provider(provider_id, update_data)
         if not updated_provider:

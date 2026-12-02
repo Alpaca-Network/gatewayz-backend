@@ -88,6 +88,18 @@ def save_state(scope: str, payload: dict[str, Any], updated_at: datetime) -> Non
     ).execute()
 
 
+def list_provider_registry_rows() -> list[dict[str, Any]]:
+    """Every providers row (active or not), only the columns that decide where a
+    provider key is sent. Raises on a read error (never an empty list)."""
+    result = (
+        get_supabase_client()
+        .table("providers")
+        .select("slug, is_active, base_url, api_key_env_var, metadata")
+        .execute()
+    )
+    return _rows(result)
+
+
 def load_states() -> dict[str, dict[str, Any]]:
     result = (
         get_supabase_client()

@@ -38,6 +38,12 @@ KIND_PROVIDER_OUT_OF_CREDIT = "provider_out_of_credit"
 # A provider rejected Gatewayz's OWN API key (upstream 401/403: revoked, rotated,
 # expired). src/services/provider_auth_alerts.py. Subject = provider slug.
 KIND_PROVIDER_AUTH_FAILED = "provider_auth_failed"
+# A provider key was NOT sent because the destination or the key's env var is
+# not on the code allowlist (src/security/upstream_guard.py). Subject = slug.
+KIND_PROVIDER_ENDPOINT_BLOCKED = "provider_endpoint_blocked"
+# The scheduled check found providers rows that break the same allowlist
+# (src/services/spend_guard/provider_registry_check.py). Subject = slug + digest.
+KIND_PROVIDER_REGISTRY_TAMPERED = "provider_registry_tampered"
 
 SUBJECT_PREFIX = "[Gatewayz spend guard]"
 

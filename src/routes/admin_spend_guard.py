@@ -1,8 +1,9 @@
 """Spend guard admin endpoints.
 
 GET /admin/spend-guard: latest spend reconciliation per provider, the
-provider emergency stops, and the accounts with the most usage not backed by
-paid money. Read-only. Snapshots come from ``spend_guard_state`` (written by
+provider emergency stops, the provider registry check (providers rows against
+the code allowlist of key destinations), and the accounts with the most usage
+not backed by paid money. Read-only. Snapshots come from ``spend_guard_state`` (written by
 the scheduled job on whichever replica ran last); ``?live=true`` recomputes
 the account view from the database now, without sending alerts or suspending
 anything. Never returns secrets: only whether each credential is set.
@@ -87,6 +88,13 @@ def _live_accounts(limit: int) -> dict[str, Any]:
     }
 
 
+def _live_provider_registry() -> dict[str, Any]:
+    from src.db import spend_guard as db
+    from src.services.spend_guard.provider_registry_check import evaluate_rows
+
+    return evaluate_rows(db.list_provider_registry_rows(), datetime.now(UTC))
+
+
 @router.get("/admin/spend-guard", tags=["admin"])
 async def get_spend_guard(
     live: bool = Query(False, description="Recompute the account view now (no alerts)"),
@@ -130,11 +138,26 @@ async def get_spend_guard(
             if isinstance(accounts.get(key), list):
                 accounts[key] = accounts[key][:limit]
 
+    # providers rows checked against the code allowlist for provider key
+    # destinations: slug, field, reason and hostname only.
+    registry_state = states.get("provider_registry") or {}
+    provider_registry = dict(registry_state.get("payload") or {})
+    provider_registry["updated_at"] = registry_state.get("updated_at")
+    if live:
+        try:
+            provider_registry = await asyncio.to_thread(_live_provider_registry)
+            provider_registry["live"] = True
+        except Exception as e:  # noqa: BLE001 - keep the snapshot, say it is not live
+            logger.error("spend guard live provider registry read failed: %s", type(e).__name__)
+            provider_registry["live"] = False
+            provider_registry["live_error"] = type(e).__name__
+
     return {
         "success": True,
         "data": {
             "config": _config_block(),
             "providers": providers,
+            "provider_registry": provider_registry,
             "unverifiable_providers": unverifiable,
             "accounts": accounts,
             "provider_stops": stops,
