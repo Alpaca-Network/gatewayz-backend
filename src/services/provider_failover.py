@@ -486,6 +486,28 @@ def _is_known_free_model(model_id: str) -> bool:
     return bool(is_free_model(model_id))
 
 
+def _refuse_free_model_for_gated_signup(user: dict) -> None:
+    """402 for a $0-balance account whose sign-up was gated, when
+    SIGNUP_GUARD_RESTRICT_FREE_MODELS is on (off by default: no lookup at all)."""
+    from src.services import signup_guard
+
+    if not signup_guard.free_models_withheld(user.get("id")):
+        return
+    raise HTTPException(
+        status_code=402,
+        detail={
+            "error": {
+                "message": (
+                    "Free models are not available on this account yet. "
+                    "Add credits to start using the API."
+                ),
+                "type": "insufficient_credits",
+                "code": "credits_required",
+            }
+        },
+    )
+
+
 def restrict_chain_for_zero_balance_free_model(
     model_id: str,
     provider_chain: list[str],
@@ -513,6 +535,7 @@ def restrict_chain_for_zero_balance_free_model(
         )
         if spendable > 0:
             return provider_chain
+        _refuse_free_model_for_gated_signup(u)
 
     free_providers = _free_providers_for_model(model_id)
     restricted = [p for p in provider_chain if p in free_providers]

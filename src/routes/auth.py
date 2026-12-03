@@ -30,6 +30,7 @@ from src.security.privy_token import (
     verify_privy_access_token,
 )
 from src.security.roles import resolve_role_fields
+from src.services import signup_guard
 from src.services.auth_cache import (
     cache_user_by_privy_id,
     cache_user_by_username,
@@ -1037,12 +1038,22 @@ async def privy_auth(
                 )
             logger.debug(f"Resolved unique username for new user: {username}")
 
+            # Sign-up guard: the account is always created; only the free
+            # sign-up grant depends on the decision (src/services/signup_guard.py).
+            auth_method_str = auth_method.value if hasattr(auth_method, "value") else str(auth_method)
+            signup_decision = await signup_guard.evaluate_signup(
+                email=email,
+                client_ip=client_ip,
+                auth_method=auth_method_str,
+                privy_user_id=request.user.id,
+                token_verified=token_verified,
+                linked_accounts=request.user.linked_accounts,
+                is_guest=request.user.is_guest,
+            )
+            signup_grant = signup_guard.trial_grant(signup_decision)
+
             # Create user with Privy ID
             try:
-                # Convert auth_method enum to string for create_enhanced_user
-                auth_method_str = (
-                    auth_method.value if hasattr(auth_method, "value") else str(auth_method)
-                )
                 # Use a placeholder email if no valid email is available
                 # Note: We use a safe placeholder instead of the Privy ID because
                 # Privy IDs contain colons which are not valid in email addresses
@@ -1077,8 +1088,10 @@ async def privy_auth(
                     email=user_email,
                     auth_method=auth_method_str,
                     privy_user_id=request.user.id,
-                    credits=0,  # No free credits — paid only
-                    subscription_status="inactive",
+                    # Standard sign-up grant (TRIAL_CREDITS_AMOUNT), or none
+                    # when the sign-up guard gated this sign-up.
+                    credits=signup_grant.credits,
+                    subscription_status=signup_grant.subscription_status,
                 )
             except Exception as creation_error:
                 logger.warning(
@@ -1141,7 +1154,7 @@ async def privy_auth(
                 user_payload = {
                     "username": username,
                     "email": fallback_email,
-                    "purchased_credits": 0.0,
+                    "purchased_credits": signup_grant.credits,
                     "subscription_allowance": 0.0,
                     "privy_user_id": request.user.id,
                     "auth_method": (
@@ -1372,6 +1385,10 @@ async def privy_auth(
 
             logger.info(f"New Privy user created: {user_data['user_id']}")
 
+            background_tasks.add_task(
+                signup_guard.record_signup, user_data["user_id"], signup_decision
+            )
+
             _ingest_privy_wallets(
                 user_data["user_id"], request.user.linked_accounts, token_verified
             )
@@ -1435,7 +1452,7 @@ async def privy_auth(
 
             return PrivyAuthResponse(
                 success=True,
-                message="Account created successfully",
+                message=signup_guard.signup_message(signup_decision),
                 user_id=user_data["user_id"],
                 api_key=user_data["primary_api_key"],
                 auth_method=auth_method,
@@ -1595,21 +1612,27 @@ async def register_user(
             logger.error("Timeout checking existing username, treating as unavailable")
             raise HTTPException(status_code=503, detail="Service temporarily unavailable")
 
+        # Sign-up guard: this route proves no identity (the email is not
+        # verified), so the free sign-up grant is never given here.
+        auth_method_str = (
+            request.auth_method.value
+            if hasattr(request.auth_method, "value")
+            else str(request.auth_method)
+        )
+        signup_decision = await signup_guard.evaluate_signup(
+            email=request.email, client_ip=client_ip, auth_method=auth_method_str
+        )
+        signup_grant = signup_guard.trial_grant(signup_decision)
+
         # Create user first
         try:
-            # Convert auth_method enum to string for create_enhanced_user
-            auth_method_str = (
-                request.auth_method.value
-                if hasattr(request.auth_method, "value")
-                else str(request.auth_method)
-            )
             user_data = users_module.create_enhanced_user(
                 username=request.username,
                 email=request.email,
                 auth_method=auth_method_str,
                 privy_user_id=None,  # No Privy for direct registration
-                credits=0,  # No free credits — paid only
-                subscription_status="inactive",
+                credits=signup_grant.credits,
+                subscription_status=signup_grant.subscription_status,
             )
         except Exception as creation_error:
             logger.warning(
@@ -1731,6 +1754,7 @@ async def register_user(
             logger.warning(f"Failed to send welcome email: {e}")
 
         logger.info(f"User registered successfully: {user_data['user_id']}")
+        background_tasks.add_task(signup_guard.record_signup, user_data["user_id"], signup_decision)
 
         return UserRegistrationResponse(
             user_id=user_data["user_id"],
@@ -1742,7 +1766,7 @@ async def register_user(
             scope_permissions=user_data.get("scope_permissions", {}),
             auth_method=request.auth_method,
             subscription_status=SubscriptionStatus.TRIAL,
-            message="Account created successfully",
+            message=signup_guard.signup_message(signup_decision),
             timestamp=datetime.now(UTC),
         )
 

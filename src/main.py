@@ -562,6 +562,7 @@ def create_app() -> FastAPI:
         # Spend guard: provider spend reconciliation + unbacked-usage accounts.
         ("admin_spend_guard", "Admin Spend Guard"),
         ("admin_abuse_guard", "Admin Key Abuse Guard"),  # temporary key blocks
+        ("admin_signup_guard", "Admin Sign-up Guard"),  # free-grant eligibility at sign-up
         # Provider accounts out of credit: list + clear after a top-up.
         ("admin_provider_outages", "Admin Provider Outages"),
         (

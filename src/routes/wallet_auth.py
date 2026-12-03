@@ -46,6 +46,7 @@ from src.schemas import AuthMethod, PrivyAuthRequest, PrivyAuthResponse, PrivyUs
 from src.security.deps import get_account_owner_id, get_user_id
 from src.security.siwe import SIWE_MESSAGE_TTL_SECONDS, build_siwe_message
 from src.security.wallet_signature import recover_wallet_address
+from src.services import signup_guard
 from src.services.auth_rate_limiting import AuthRateLimitType, check_auth_rate_limit, get_client_ip
 from src.services.endpoint_rate_limiter import create_endpoint_rate_limit
 from src.services.payment_gate import resolve_key_environment
@@ -295,8 +296,12 @@ def _wallet_login_existing_user(
 
 def _wallet_signup_new_user(
     address: str,
-    background_tasks: BackgroundTasks,  # noqa: ARG001 -- kept for signature symmetry
+    background_tasks: BackgroundTasks,
+    signup_decision: signup_guard.SignupDecision | None = None,
 ) -> PrivyAuthResponse:
+    # A wallet signature is not a strong identity for the sign-up guard, so a
+    # wallet sign-up is created without the free sign-up grant while it is on.
+    signup_grant = signup_guard.trial_grant(signup_decision)
     client = supabase_config.get_supabase_client()
     username = _generate_unique_username(client, f"wallet_{address[2:8]}")
     email = f"wallet+{address}@wallet.placeholder"
@@ -304,7 +309,7 @@ def _wallet_signup_new_user(
     user_payload = {
         "username": username,
         "email": email,
-        "purchased_credits": 0.0,
+        "purchased_credits": signup_grant.credits,
         "subscription_allowance": 0.0,
         "auth_method": AuthMethod.WALLET.value,
         "created_at": datetime.now(UTC).isoformat(),
@@ -347,9 +352,12 @@ def _wallet_signup_new_user(
             "Wallet signup: user %s created but linking wallet %s failed", user_id, address
         )
 
+    if signup_decision is not None:
+        background_tasks.add_task(signup_guard.record_signup, user_id, signup_decision)
+
     return PrivyAuthResponse(
         success=True,
-        message="Account created successfully",
+        message=signup_guard.signup_message(signup_decision),
         user_id=user_id,
         api_key=api_key,
         auth_method=AuthMethod.WALLET,
@@ -357,14 +365,14 @@ def _wallet_signup_new_user(
         is_new_user=True,
         display_name=username,
         email=None,
-        credits=0.0,
+        credits=signup_grant.credits,
         timestamp=datetime.now(UTC),
         subscription_status="inactive",
         tier="basic",
         tier_display_name="Basic",
         subscription_allowance=0.0,
-        purchased_credits=0.0,
-        total_credits=0.0,
+        purchased_credits=signup_grant.credits,
+        total_credits=signup_grant.credits,
     )
 
 
@@ -392,7 +400,13 @@ async def wallet_verify(
         return _wallet_login_existing_user(existing, background_tasks)
 
     await _enforce_auth_rate_limit(raw_request, AuthRateLimitType.REGISTER, "wallet sign-up")
-    return _wallet_signup_new_user(body.wallet_address, background_tasks)
+    signup_decision = await signup_guard.evaluate_signup(
+        email=None,
+        client_ip=get_client_ip(raw_request),
+        auth_method=AuthMethod.WALLET.value,
+        account_ref=body.wallet_address,
+    )
+    return _wallet_signup_new_user(body.wallet_address, background_tasks, signup_decision)
 
 
 @router.post("/auth/wallet/link/nonce", tags=["wallet_auth"])
