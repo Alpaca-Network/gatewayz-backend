@@ -701,8 +701,8 @@ def record_signup(user_id: int, decision: SignupDecision | None) -> None:
                     "trial_withheld": trial_grant(decision).withheld,
                 },
                 "ip_hash": decision.ip_hash,
-                "email_domain": decision.email_domain,
-                "auth_method": decision.auth_method,
+                "email_domain": (decision.email_domain or "")[:255] or None,
+                "auth_method": (decision.auth_method or "")[:64] or None,
                 "identity_source": decision.identity_source,
             }
         )

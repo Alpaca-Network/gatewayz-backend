@@ -1040,7 +1040,9 @@ async def privy_auth(
 
             # Sign-up guard: the account is always created; only the free
             # sign-up grant depends on the decision (src/services/signup_guard.py).
-            auth_method_str = auth_method.value if hasattr(auth_method, "value") else str(auth_method)
+            auth_method_str = (
+                auth_method.value if hasattr(auth_method, "value") else str(auth_method)
+            )
             signup_decision = await signup_guard.evaluate_signup(
                 email=email,
                 client_ip=client_ip,
