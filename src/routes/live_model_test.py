@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from src.security.deps import require_admin
+from src.security.deps import require_admin_or_env_key
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +282,31 @@ def _build_provider_summaries(results: list[ModelTestResult]) -> list[ProviderSu
 # ---------------------------------------------------------------------------
 
 
+def _sweep_api_key(admin_user: dict) -> str:
+    """The key the sweep's test calls are made (and billed) with.
+
+    A signed-in admin runs the sweep on their own key. The scheduled job signs
+    in with the ADMIN_API_KEY env key, which is not a user key and cannot make
+    inference calls, so in that case the sweep uses LIVE_TEST_API_KEY: an
+    ordinary, capped user key kept in the server environment only.
+    """
+    import os
+
+    if admin_user.get("auth") == "env_key":
+        sweep_key = (os.environ.get("LIVE_TEST_API_KEY") or "").strip()
+        if not sweep_key:
+            raise HTTPException(
+                status_code=503,
+                detail="LIVE_TEST_API_KEY is not configured; the sweep has no key to test with",
+            )
+        return sweep_key
+
+    own_key = admin_user.get("api_key", "")
+    if not own_key:
+        raise HTTPException(status_code=400, detail="Admin user has no API key")
+    return own_key
+
+
 @router.post("/run", response_model=LiveTestReport)
 async def run_live_model_test(
     gateway: str | None = Query(None, description="Filter by gateway"),
@@ -299,23 +324,20 @@ async def run_live_model_test(
             "Default false (existing behavior unchanged)."
         ),
     ),
-    admin_user: dict = Depends(require_admin),
+    admin_user: dict = Depends(require_admin_or_env_key),
 ) -> LiveTestReport:
     """
     Run a live inference test against all (or filtered) catalog models.
 
     Sends a minimal 5-token chat completion to each model through the gateway,
-    using the admin user's API key. Returns per-provider stats and failure details.
+    using the admin user's API key (or LIVE_TEST_API_KEY for the scheduled job). Returns per-provider stats and failure details.
 
     **Warning**: This makes real inference calls. With 1000+ models at concurrency=5,
     expect ~10-30 minutes and a small credit cost (~$0.01-0.05).
     """
     import os
 
-    # Use the admin's own API key (already authenticated)
-    admin_api_key = admin_user.get("api_key", "")
-    if not admin_api_key:
-        raise HTTPException(status_code=400, detail="Admin user has no API key")
+    admin_api_key = _sweep_api_key(admin_user)
 
     # Determine base URL for self-calls.
     # IMPORTANT: Do NOT use BASE_URL here — that is the external public URL which routes
@@ -436,7 +458,7 @@ async def run_live_model_test(
 
 @router.get("/status")
 async def get_live_test_status(
-    admin_user: dict = Depends(require_admin),
+    admin_user: dict = Depends(require_admin_or_env_key),
 ) -> dict:
     """Check if the live test endpoint is available."""
     return {

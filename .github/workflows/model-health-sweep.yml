@@ -5,8 +5,10 @@ name: Model Health Sweep (cron)
 # (dead / 404 / 5xx) are marked 'down' and hidden from the catalog; models that
 # merely rate-limit (429), time out, or have auth issues are never hidden.
 #
-# REQUIRED SECRET: ADMIN_API_KEY — an admin API key accepted by require_admin on
-# POST /admin/live-test/run. Set it in the repo's Actions secrets.
+# REQUIRED SECRET: ADMIN_API_KEY — the server's admin key, accepted on
+# POST /admin/live-test/run. Set it in the repo's Actions secrets. The test
+# calls themselves use LIVE_TEST_API_KEY, an ordinary capped key that lives in
+# the server environment only (never in GitHub).
 
 on:
   schedule:
