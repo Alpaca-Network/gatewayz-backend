@@ -7,16 +7,18 @@ name: Terminal conformance (Claude Code on Gatewayz)
 # shown in the job summary.
 #
 # Needs the repository secret GATEWAYZ_CONFORMANCE_KEY: a Gatewayz API key on
-# an account with credits (each nightly run uses roughly 2-3M tokens across the
-# default ten models).
+# an account with credits. Weekly since 2026-12-18: the nightly run of ten
+# models cost ~$4.6/night and drained the account in two days. The default
+# eight models cost roughly $1-2 a run; the runner refuses to start below $2
+# and fails the job if requests hit 402 insufficient credits.
 
 on:
   schedule:
-    - cron: "30 3 * * *" # 03:30 UTC nightly
+    - cron: "30 3 * * 1" # 03:30 UTC Mondays
   workflow_dispatch:
     inputs:
       models:
-        description: "Space-separated model ids (empty = the default ten)"
+        description: "Space-separated model ids (empty = the default eight)"
         required: false
         default: ""
 
