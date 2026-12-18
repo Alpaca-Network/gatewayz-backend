@@ -33,22 +33,59 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 DEFAULT_BASE_URL = "https://api.gatewayz.ai"
 AGENT_READY_SCENARIOS = ("tool_loop", "parallel_tools", "large_file")
+# openai/gpt-5.5 and grok-4 were dropped from the default list on 2026-12-18:
+# together they were ~70% of each run's cost (~$3.4 of ~$4.6). Run them on
+# demand with --models (workflow_dispatch input) when needed.
 DEFAULT_MODELS = (
     "anthropic/claude-sonnet-5-5",
     "anthropic/claude-haiku-4-5-20251001",
-    "openai/gpt-5.5",
     "openai/gpt-5.4-mini",
-    "grok-4",
     "moonshot/kimi-k2.6",
     "deepseek-ai/DeepSeek-V4.1-Flash",
     "deepseek-ai/DeepSeek-V4-Pro",
     "Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo",
     "zai-org/GLM-5.3",
 )
+
+
+# A run of the default models costs about $1-2. Below this balance the run is
+# refused up front instead of producing a page of 402 failures.
+DEFAULT_MIN_BALANCE_USD = 2.0
+# Exit codes: 2 = setup problem, 3 = the account is out of credits.
+EXIT_NO_CREDITS = 3
+_CREDIT_ERROR_MARKERS = ("insufficient credits", "insufficient_credits", "402")
+
+
+def fetch_balance(key: str, base_url: str, timeout: int = 20) -> float | None:
+    """The key's account balance in USD from GET /user/balance, or None if unknown."""
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/user/balance",
+        headers={"Authorization": f"Bearer {key}", "User-Agent": "gatewayz-conformance"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https URL
+            data = json.loads(resp.read().decode())
+    except (urllib.error.URLError, ValueError, OSError):
+        return None
+    credits = data.get("credits") if isinstance(data, dict) else None
+    return float(credits) if isinstance(credits, (int, float)) else None
+
+
+def credit_failures(report: dict) -> list[str]:
+    """Model/scenario pairs whose final attempt failed because the account ran out of credits."""
+    hits = []
+    for model in report.get("models", []):
+        for sc in model.get("scenarios", []):
+            detail = str(sc.get("detail") or "").lower()
+            if not sc.get("passed") and any(m in detail for m in _CREDIT_ERROR_MARKERS):
+                hits.append(f"{model.get('model')}/{sc.get('scenario')}")
+    return hits
 
 
 def _fixtures(folder: Path) -> None:
@@ -194,6 +231,12 @@ def main() -> int:
     parser.add_argument("--base-url", default=os.environ.get("GATEWAYZ_BASE_URL", DEFAULT_BASE_URL))
     parser.add_argument("--timeout", type=int, default=420, help="seconds per scenario")
     parser.add_argument("--out", default="terminal-conformance.json")
+    parser.add_argument(
+        "--min-balance",
+        type=float,
+        default=DEFAULT_MIN_BALANCE_USD,
+        help="refuse to start below this account balance in USD (0 disables the check)",
+    )
     args = parser.parse_args()
 
     key = os.environ.get("GATEWAYZ_API_KEY")
@@ -203,6 +246,20 @@ def main() -> int:
     if not shutil.which("claude"):
         print("the claude command is not on PATH", file=sys.stderr)
         return 2
+
+    if args.min_balance > 0:
+        balance = fetch_balance(key, args.base_url)
+        if balance is None:
+            print("warning: could not read the account balance; running anyway", file=sys.stderr)
+        elif balance < args.min_balance:
+            print(
+                f"account balance ${balance:.2f} is below --min-balance ${args.min_balance:.2f}: "
+                "top up the account behind GATEWAYZ_API_KEY before running",
+                file=sys.stderr,
+            )
+            return EXIT_NO_CREDITS
+        else:
+            print(f"account balance ${balance:.2f}", flush=True)
 
     report = {"base_url": args.base_url, "client": _client_version(), "models": []}
     for model in args.models:
@@ -225,6 +282,16 @@ def main() -> int:
     Path(args.out).write_text(json.dumps(report, indent=2))
     ready = sum(m["agent_ready"] for m in report["models"])
     print(f"\n{ready} of {len(report['models'])} models agent-ready. Details: {args.out}")
+    # Running out of credits mid-run is an account problem, not a model result:
+    # fail the run so it is not reported green.
+    out_of_credits = credit_failures(report)
+    if out_of_credits:
+        print(
+            f"{len(out_of_credits)} scenario(s) failed on insufficient credits "
+            f"(e.g. {', '.join(out_of_credits[:3])}): top up the account",
+            file=sys.stderr,
+        )
+        return EXIT_NO_CREDITS
     return 0
 
 
